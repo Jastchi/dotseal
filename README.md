@@ -75,6 +75,7 @@ Use the docs as the source of truth for all details:
 - Selective encryption (`--plain-key`, `--plain-key-regex`) leaves chosen values in cleartext in `.env.enc` and git history; use only for non-secrets.
 - AES-256-GCM authenticated encryption with per-value nonces.
 - Variable names are bound as AAD, so ciphertext cannot be swapped across keys.
+- The plaintext policy in the footer is not authenticated. It cannot unseal an existing value, but it applies to new ones.
 - Integrity is per value — review `.env.enc` changes like code changes.
 
 Report vulnerabilities privately via [SECURITY.md](https://github.com/Jastchi/dotseal/blob/main/SECURITY.md).

@@ -82,6 +82,7 @@ _DOUBLE_ESCAPE = {
 
 
 # A '#' preceded by whitespace starts an inline comment in an unquoted value.
+_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 _INLINE_COMMENT_RE = re.compile(r"\s+#")
 
 
@@ -171,7 +172,12 @@ def format_value(value: str) -> str:
 def parse(text: str) -> ParsedEnv:
     """Parse the full text of a ``.env``/``.env.enc`` file into records."""
     records: list[Record] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    # Not str.splitlines(): it also breaks on U+2028, form feed and others, which
+    # may occur inside a value and would split it into a second entry.
+    lines = _NEWLINE_RE.split(text)
+    if lines[-1] == "":
+        lines.pop()
+    for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
         if stripped == "":
             records.append(Record(kind="blank", raw=""))

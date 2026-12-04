@@ -1,4 +1,5 @@
 import stat
+from typing import Any
 
 import pytest
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -10,7 +11,9 @@ from dotseal.exceptions import (
     DotsealError,
     EncryptionError,
     InvalidRecipientKeyError,
+    PlaintextPolicyError,
     RecipientNotFoundError,
+    UnsupportedFormatError,
 )
 
 SAMPLE_ENV = (
@@ -96,6 +99,177 @@ def test_backend_without_mlkem_is_a_dotseal_error(monkeypatch):
     monkeypatch.setattr(crypto, "MLKEM768PrivateKey", NoMLKEM)
     with pytest.raises(DotsealError, match="PyPI wheels"):
         crypto.generate_recipient_keypair()
+
+
+def _inject(enc: str, token: str) -> str:
+    return enc.rstrip("\n") + f" {token}\n"
+
+
+def test_tampered_footer_cannot_unseal_a_value():
+    priv, pub = crypto.generate_recipient_keypair()
+    for token in ("plain_keys=A", "plain_re=Lio="):  # base64 of ".*"
+        bad = _inject(core.encrypt_text_asymmetric("A=alpha\n", [pub]), token)
+        with pytest.raises(PlaintextPolicyError, match="A"):
+            core.set_value(bad, "B", "x", private_key=priv)
+        with pytest.raises(PlaintextPolicyError):
+            core.rotate_text_asymmetric(bad, priv, [pub])
+    key = crypto.load_key_bytes(crypto.generate_master_key())
+    bad = _inject(core.encrypt_text("A=alpha\n", key), "plain_keys=A")
+    with pytest.raises(PlaintextPolicyError):
+        core.set_value(bad, "B", "x", key_bytes=key)
+    with pytest.raises(PlaintextPolicyError):
+        core.rotate_text(bad, key, bytes(32))
+
+
+def test_caller_can_still_unseal_on_purpose():
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("A=alpha\n", [pub])
+    out = core.reencrypt_text_asymmetric("A=alpha\n", priv, enc, plain_keys=["A"])
+    assert "A=alpha" in out
+
+
+def test_cli_set_warns_about_new_cleartext(project, capsys):
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = _inject(core.encrypt_text_asymmetric("A=alpha\n", [pub]), "plain_keys=B")
+    (project / ".env.enc").write_text(enc)
+    assert main(["set", "B=oops", "--private-key", priv]) == 0
+    assert "written in cleartext by the plaintext policy: B" in capsys.readouterr().err
+
+
+def test_cli_edit_refuses_tampered_footer_before_editor(project, monkeypatch):
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = _inject(core.encrypt_text_asymmetric("A=alpha\n", [pub]), "plain_keys=A")
+    (project / ".env.enc").write_text(enc)
+    monkeypatch.setenv("EDITOR", "touch editor-ran")
+    assert main(["edit", "--private-key", priv]) == 1
+    assert not (project / "editor-ran").exists()
+
+
+def test_unknown_format_version_is_refused():
+    _, pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("A=b\n", [pub]).replace("v=3", "v=4")
+    with pytest.raises(UnsupportedFormatError, match="Upgrade"):
+        core.file_mode(enc)
+
+
+def _legacy_slot_line() -> str:
+    return next(line for line in LEGACY_FILE.splitlines() if "recipient" in line)
+
+
+def test_stray_legacy_slot_does_not_lock_out_and_can_be_removed():
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("A=b\n", [pub])
+    mixed = enc.replace("# dotseal: v=3", f"{_legacy_slot_line()}\n# dotseal: v=3")
+    assert core.decrypt_to_dict_asymmetric(mixed, priv) == {"A": "b"}
+    with pytest.raises(EncryptionError, match="mixes"):
+        core.set_value(mixed, "C", "d", private_key=priv)
+    assert "ephem=" not in core.rotate_text_asymmetric(mixed, priv, [pub])
+    repaired = core.remove_recipient_from_text(mixed, LEGACY_PUBLIC)
+    assert "v=3" in repaired and "ephem=" not in repaired
+
+
+def test_legacy_file_with_two_recipients_stays_legacy_after_removal():
+    other = _legacy_slot_line().replace("fp=c086e2ea273b5f65", "fp=0000000000000000")
+    two = LEGACY_FILE.replace("# dotseal: v=2", f"{other}\n# dotseal: v=2")
+    out = core.remove_recipient_from_text(two, "0000000000000000")
+    assert "v=2" in out
+    assert core.decrypt_to_dict_asymmetric(out, LEGACY_PRIVATE) == {"FOO": "bar"}
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [("ephem=eijZ", "ephem=AAAA eij="), ("enc=OBtH", "enc= x="), ("ephem=", "ephem=!")],
+)
+def test_malformed_legacy_slot_is_a_clean_error(old, new):
+    with pytest.raises(RecipientNotFoundError):
+        core.decrypt_to_dict_asymmetric(LEGACY_FILE.replace(old, new), LEGACY_PRIVATE)
+
+
+def test_add_legacy_recipient_to_current_file_is_refused(project):
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("A=b\n", [pub])
+    with pytest.raises(InvalidRecipientKeyError, match="legacy"):
+        core.add_recipient_to_text(enc, priv, LEGACY_PUBLIC)
+    (project / ".env.enc").write_text(enc)
+    assert main(["add-recipient", LEGACY_PUBLIC, "--private-key", priv]) == 1
+    assert (project / ".env.enc").read_text() == enc
+
+
+def test_cli_rotate_migrates_legacy_file_and_pubkey_prints(project, capsys):
+    priv, pub = crypto.generate_recipient_keypair()
+    (project / ".env.enc").write_text(LEGACY_FILE)
+    assert main(["rotate", "--private-key", LEGACY_PRIVATE, "-r", pub]) == 0
+    assert "v=3" in (project / ".env.enc").read_text()
+    capsys.readouterr()
+    assert main(["pubkey", "--private-key", priv]) == 0
+    assert capsys.readouterr().out.strip() == pub
+
+
+def test_all_zero_x25519_half_is_refused_at_load():
+    import base64
+
+    _, pub = crypto.generate_recipient_keypair()
+    raw = base64.b64decode(pub.removeprefix(crypto.PUBKEY_PREFIX))
+    bad = crypto.PUBKEY_PREFIX + base64.b64encode(raw[:-32] + bytes(32)).decode()
+    with pytest.raises(InvalidRecipientKeyError):
+        crypto.load_recipient_public_key(bad)
+
+
+def test_cli_encrypt_reports_cleartext_the_file_policy_asked_for(project, capsys):
+    key = crypto.generate_master_key()
+    enc = _inject(
+        core.encrypt_text("A=a\n", crypto.load_key_bytes(key)), "plain_re=TkVXXy4q"
+    )
+    (project / ".env.enc").write_text("NEW_TOKEN=s3cret\n" + enc)
+    assert main(["encrypt", ".env.enc", ".env.enc", "--key", key]) == 0
+    assert "recorded in the input file: NEW_TOKEN" in capsys.readouterr().err
+
+
+def test_encrypt_refuses_a_regex_covering_a_sealed_value():
+    key = crypto.load_key_bytes(crypto.generate_master_key())
+    enc = core.encrypt_text("PUBLIC_A=a\n", key)
+    with pytest.raises(PlaintextPolicyError, match="PUBLIC_A"):
+        core.encrypt_text(enc, key, plain_key_regex=["PUBLIC_.*"])
+
+
+def test_cli_edit_refuses_mixed_slots_before_editor(project, monkeypatch):
+    priv, pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("A=b\n", [pub])
+    mixed = enc.replace("# dotseal: v=3", f"{_legacy_slot_line()}\n# dotseal: v=3")
+    (project / ".env.enc").write_text(mixed)
+    monkeypatch.setenv("EDITOR", "touch editor-ran")
+    assert main(["edit", "--private-key", priv]) == 1
+    assert not (project / "editor-ran").exists()
+
+
+@pytest.mark.parametrize("asymmetric", [False, True])
+def test_set_value_keeps_other_values_intact(asymmetric):
+    keys: dict[str, Any]
+    source = 'PW="a # b"\nLEAD="  x"\nNOTE="x # y"\n'
+    if asymmetric:
+        priv, pub = crypto.generate_recipient_keypair()
+        enc = core.encrypt_text_asymmetric(source, [pub], plain_keys=["NOTE"])
+        keys = {"private_key": priv}
+    else:
+        key = crypto.load_key_bytes(crypto.generate_master_key())
+        enc = core.encrypt_text(source, key, plain_keys=["NOTE"])
+        keys = {"key_bytes": key}
+    out = core.set_value(enc, "NEW", "n # m", **keys)
+    expected = {"PW": "a # b", "LEAD": "  x", "NOTE": "x # y", "NEW": "n # m"}
+    assert {k: core.get_value(out, k, **keys) for k in expected} == expected
+    assert core.new_cleartext_keys(enc, out) == []
+
+
+@pytest.mark.parametrize(
+    "separator", ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1e"]
+)
+def test_unusual_line_separators_stay_inside_the_value(separator):
+    key = crypto.load_key_bytes(crypto.generate_master_key())
+    value = f"abc{separator}EVIL=1{separator}"
+    out = core.set_value(core.encrypt_text("A=a\n", key), "S", value, key_bytes=key)
+    assert core.decrypt_to_dict(out, key) == {"A": "a", "S": value}
+    cleartext = core.decrypt_text(out, key)
+    assert core.decrypt_to_dict(core.encrypt_text(cleartext, key), key)["S"] == value
 
 
 def test_tampered_slot_does_not_unwrap():

@@ -60,6 +60,14 @@ class EncryptionError(DotsealError):
     """Raised when a value cannot be encrypted."""
 
 
+class PlaintextPolicyError(EncryptionError):
+    """Raised when a file's own policy would turn a sealed value into cleartext."""
+
+
+class UnsupportedFormatError(DotsealError):
+    """Raised for a file written in a format version this release does not know."""
+
+
 class ParseError(DotsealError):
     """Raised when a .env / .env.enc file cannot be parsed."""
 

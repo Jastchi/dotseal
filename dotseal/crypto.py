@@ -294,9 +294,11 @@ def load_recipient_public_key(value: str) -> hpke.MLKEM768X25519PublicKey:
     raw = _public_key_bytes(value)
     try:
         with _mlkem_backend():
+            x25519 = X25519PublicKey.from_public_bytes(raw[_MLKEM_PUBLIC_SIZE:])
+            # A low-order point only fails at exchange time; fail here instead.
+            X25519PrivateKey.generate().exchange(x25519)
             return hpke.MLKEM768X25519PublicKey(
-                MLKEM768PublicKey.from_public_bytes(raw[:_MLKEM_PUBLIC_SIZE]),
-                X25519PublicKey.from_public_bytes(raw[_MLKEM_PUBLIC_SIZE:]),
+                MLKEM768PublicKey.from_public_bytes(raw[:_MLKEM_PUBLIC_SIZE]), x25519
             )
     except ValueError as exc:
         raise InvalidRecipientKeyError("Public key is not a valid key.") from exc

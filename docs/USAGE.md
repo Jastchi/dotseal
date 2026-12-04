@@ -52,6 +52,7 @@ python -c "from dotseal import load_env; load_env('.env.enc')"
 | --- | --- |
 | `init` | Generate symmetric master key (`.dotseal.key`) |
 | `keygen` | Generate asymmetric recipient keypair |
+| `pubkey` | Print the public key for your private key |
 | `encrypt [in] [out]` | Encrypt values (`.env` -> `.env.enc` by default) |
 | `decrypt [in] [out]` | Decrypt values (`.env.enc` -> `.env` by default) |
 | `edit [file]` | Edit encrypted file safely in `$EDITOR` |
@@ -164,6 +165,11 @@ warning listing the affected key names before writing.
 | Encrypt new cleartext keys under an updated policy | `dotseal encrypt` (on `.env` or a partially encrypted file) |
 | Make a previously **plaintext** key encrypted | `dotseal encrypt --plain-key …` or `dotseal edit --plain-key …` |
 | Make a previously **encrypted** key plaintext | `dotseal decrypt`, edit `.env`, then `dotseal encrypt --plain-key …`, **or** `dotseal edit --plain-key …` |
+
+The footer policy never unseals a value on its own. If it marks a sealed value as
+plaintext (for example because someone edited the line), `set`, `edit` and `rotate`
+stop with an error. `encrypt` likewise refuses a regex that matches a sealed value.
+`encrypt`, `set` and `edit` list values left in cleartext that you did not ask for.
 
 `dotseal edit` decrypts to a temp file, applies the policy on save, and can both seal
 and unseal keys. Re-running `encrypt` alone cannot downgrade `ENC[…]` back to plain.

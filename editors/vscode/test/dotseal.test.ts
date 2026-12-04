@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   decryptText,
   encryptText,
+  newCleartextKeys,
   parseMetadata,
-  reencryptText
+  reencryptText,
+  rotateText
 } from "../src/dotseal/core";
 import {
   decryptValue,
@@ -181,6 +183,32 @@ describe("dotseal core re-encryption guards", () => {
 
     expect(() => decryptText(asym, keyBytes)).toThrow(/asymmetric/);
     expect(() => encryptText(asym, keyBytes)).toThrow(/asymmetric/);
+  });
+
+  it("rejects asymmetric (v=3) files and unknown versions", () => {
+    const body = "FOO=ENC[AES_GCM,data:aGVsbG8=]\n";
+    const v3 =
+      body +
+      "# dotseal:recipient fp=abc enc=ghi\n" +
+      "# dotseal: v=3 alg=AES_GCM+MLKEM768X25519\n";
+
+    expect(() => decryptText(v3, keyBytes)).toThrow(/asymmetric/);
+    expect(() => decryptText(`${body}# dotseal: v=4\n`, keyBytes)).toThrow(/v=4/);
+  });
+
+  it("never unseals a value because the footer says so", () => {
+    const sealed = encryptText("A=alpha\n", keyBytes);
+    const tampered = `${sealed.trimEnd()} plain_keys=A,B\n`;
+
+    expect(() => reencryptText("A=alpha\n", keyBytes, tampered)).toThrow(/marks sealed/);
+    expect(() => rotateText(tampered, keyBytes, Buffer.alloc(32, 2))).toThrow(/marks sealed/);
+    expect(reencryptText("A=alpha\n", keyBytes, tampered, { plainKeys: ["A"] })).toContain(
+      "A=alpha"
+    );
+  });
+
+  it("lists new cleartext values", () => {
+    expect(newCleartextKeys("A=1\n", "A=1\nB=2\n")).toEqual(["B"]);
   });
 
   it("parseMetadata skips recipient lines and reads the footer", () => {

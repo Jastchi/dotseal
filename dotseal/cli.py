@@ -3,6 +3,7 @@
 Commands:
     init                     create a master key + gitignore it (symmetric)
     keygen                   create a post-quantum recipient key pair (asymmetric)
+    pubkey                   print the public key for your private key
     encrypt [in] [out]       .env      -> .env.enc
     decrypt [in] [out]       .env.enc  -> .env  (auto-detects sym/asym)
     edit [file]              decrypt -> $EDITOR -> re-encrypt (sops-style)
@@ -246,6 +247,24 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pubkey(args: argparse.Namespace) -> int:
+    private_key = _resolve_private_key(args, search_dir=os.getcwd())
+    print(crypto.public_key_str_from_private(private_key))
+    return 0
+
+
+def _warn_after_change(original: str, updated: str) -> None:
+    """Point out what a rewrite of an existing file leaves weakly protected."""
+    exposed = core.new_cleartext_keys(original, updated)
+    if exposed:
+        _warn(f"written in cleartext by the plaintext policy: {', '.join(exposed)}")
+    if core.is_legacy_file(updated):
+        _warn(
+            "this file is still wrapped with X25519 only, which is not "
+            "post-quantum safe; migrate it with `dotseal rotate`."
+        )
+
+
 def cmd_encrypt(args: argparse.Namespace) -> int:
     text = _read(args.input)
     search_dir = os.path.dirname(os.path.abspath(args.input))
@@ -281,6 +300,14 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     with open(args.output, "w", encoding="utf-8") as fh:
         fh.write(out)
     print(f"Encrypted {args.input} -> {args.output} ({mode_note})")
+    unasked = core.unasked_cleartext_keys(
+        out, plain_keys=plain_keys, plain_key_regex=plain_key_regex
+    )
+    if unasked:
+        _warn(
+            "left in cleartext by the policy recorded in the input file: "
+            f"{', '.join(unasked)}"
+        )
     return 0
 
 
@@ -318,12 +345,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         original_text = _read(args.input)
         is_asym = core.file_mode(original_text) == "asymmetric"
         if is_asym:
+            core.is_legacy_file(original_text)  # refuses mixed slots up front
             private_key = _resolve_private_key(args, search_dir=search_dir)
             cleartext = core.decrypt_text_asymmetric(original_text, private_key)
         else:
             cleartext = core.decrypt_text(
                 original_text, _resolve_key_bytes(args, search_dir=search_dir)
             )
+        # Fail before the editor opens: re-editing could not fix this.
+        core.check_policy_keeps_sealed(
+            parser.parse(original_text),
+            plain_keys=getattr(args, "plain_key", None),
+            plain_key_regex=getattr(args, "plain_key_regex", None),
+        )
     else:
         # Allow creating a new encrypted file by editing from scratch.
         recipients = _collect_recipients(args)
@@ -427,6 +461,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         with open(args.input, "w", encoding="utf-8") as fh:
             fh.write(out)
         print(f"Saved encrypted changes to {args.input}")
+        if original_text is not None:
+            _warn_after_change(original_text, out)
         return 0
     finally:
         if not keep_tmp:
@@ -561,6 +597,7 @@ def cmd_set(args: argparse.Namespace) -> int:
         key_bytes = _resolve_key_bytes(args, search_dir=search_dir)
         out = core.set_value(text, key, value, key_bytes=key_bytes)
     core.write_secret_file(args.file, out, mode=0o644)
+    _warn_after_change(text, out)
     return 0
 
 
@@ -646,6 +683,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print private + public keys to stdout instead of writing to disk.",
     )
     p_keygen.set_defaults(func=cmd_keygen)
+
+    p_pub = sub.add_parser(
+        "pubkey", help="Print the public key that belongs to your private key."
+    )
+    add_private_key_args(p_pub)
+    p_pub.set_defaults(func=cmd_pubkey)
 
     p_enc = sub.add_parser("encrypt", help="Encrypt a cleartext .env into .env.enc.")
     p_enc.add_argument("input", nargs="?", default=".env")

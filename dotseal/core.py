@@ -24,8 +24,10 @@ from .exceptions import (
     KeyFingerprintMismatchError,
     KeyNotFoundError,
     MasterKeyNotFoundError,
+    PlaintextPolicyError,
     PrivateKeyNotFoundError,
     RecipientNotFoundError,
+    UnsupportedFormatError,
 )
 
 # --- Well-known names -------------------------------------------------------
@@ -41,6 +43,11 @@ METADATA_PREFIX = "# dotseal:"
 METADATA_VERSION = "1"  # symmetric (single master key)
 METADATA_VERSION_ASYM = "3"  # asymmetric (ML-KEM-768 + X25519 recipients)
 METADATA_VERSION_ASYM_LEGACY = "2"  # asymmetric, X25519 only (read/edit support)
+_KNOWN_VERSIONS = (
+    METADATA_VERSION,
+    METADATA_VERSION_ASYM_LEGACY,
+    METADATA_VERSION_ASYM,
+)
 PLAINTEXT_KEYS_TOKEN = "plain_keys"
 PLAINTEXT_REGEX_TOKEN = "plain_re"
 
@@ -313,6 +320,88 @@ def _should_encrypt_value(
     return not any(pattern.fullmatch(key) for pattern in plain_regex_compiled)
 
 
+def check_policy_keeps_sealed(
+    original: parser.ParsedEnv,
+    *,
+    plain_keys: list[str] | None = None,
+    plain_key_regex: list[str] | None = None,
+) -> tuple[set[str], list[str], list[re.Pattern[str]]]:
+    """Refuse to unseal a value on the say-so of the file's own footer.
+
+    The footer is not authenticated: anyone who can edit the file can add
+    ``plain_keys`` / ``plain_re``. A value that is currently sealed may only
+    become cleartext when the *caller* names it in ``plain_keys`` or
+    ``plain_key_regex``.
+
+    Returns:
+        The effective policy, as :func:`_resolved_plaintext_policy` does.
+
+    Raises:
+        PlaintextPolicyError: if the effective policy would unseal such a value.
+    """
+    policy = _resolved_plaintext_policy(original, plain_keys, plain_key_regex)
+    keys, _, compiled = policy
+    asked_keys = set(plain_keys or [])
+    asked = _compile_regexes([p for p in plain_key_regex or [] if p])
+    unsealed = sorted(
+        key
+        for key in _sealed_keys(original)
+        if not _should_encrypt_value(key, keys, compiled)
+        and _should_encrypt_value(key, asked_keys, asked)
+    )
+    if unsealed:
+        raise PlaintextPolicyError(
+            f"The file's footer marks sealed value(s) as plaintext: "
+            f"{', '.join(unsealed)}. Check who changed the '# dotseal:' line. "
+            "To keep them sealed, remove plain_keys / plain_re from that line. "
+            "To unseal them on purpose, run `dotseal edit --plain-key NAME`."
+        )
+    return policy
+
+
+def _sealed_keys(parsed: parser.ParsedEnv) -> set[str]:
+    return {
+        r.key
+        for r in parsed.records
+        if r.kind == "entry" and crypto.is_encrypted_value(r.value)
+    }
+
+
+def new_cleartext_keys(original_text: str, updated_text: str) -> list[str]:
+    """Names whose cleartext value in ``updated_text`` is new or changed."""
+
+    def cleartext(text: str) -> set[tuple[str, str]]:
+        return {
+            (r.key, r.value)
+            for r in parser.parse(text).records
+            if r.kind == "entry" and not crypto.is_encrypted_value(r.value)
+        }
+
+    return sorted(
+        {key for key, _ in cleartext(updated_text) - cleartext(original_text)}
+    )
+
+
+def unasked_cleartext_keys(
+    text: str,
+    *,
+    plain_keys: list[str] | None = None,
+    plain_key_regex: list[str] | None = None,
+) -> list[str]:
+    """Names left in cleartext in ``text`` that the caller's policy did not ask for."""
+    asked_keys = set(plain_keys or [])
+    asked = _compile_regexes([p for p in plain_key_regex or [] if p])
+    return sorted(
+        {
+            r.key
+            for r in parser.parse(text).records
+            if r.kind == "entry"
+            and not crypto.is_encrypted_value(r.value)
+            and _should_encrypt_value(r.key, asked_keys, asked)
+        }
+    )
+
+
 def build_metadata_line(
     key_bytes: bytes,
     *,
@@ -379,7 +468,13 @@ def parse_metadata(parsed: parser.ParsedEnv) -> dict[str, str]:
         if text.startswith(RECIPIENT_PREFIX):
             continue  # recipient lines are parsed separately
         if _is_footer_line(text):
-            return _parse_tokens(text[len(METADATA_PREFIX) :].strip())
+            meta = _parse_tokens(text[len(METADATA_PREFIX) :].strip())
+            if meta["v"] not in _KNOWN_VERSIONS:
+                raise UnsupportedFormatError(
+                    f"This file uses dotseal format v={meta['v']}, which this "
+                    "release does not support. Upgrade dotseal."
+                )
+            return meta
     return {}
 
 
@@ -502,6 +597,19 @@ def encrypt_text(
     resolved_plain_keys, resolved_plain_regex, resolved_plain_regex_compiled = (
         _resolved_plaintext_policy(parsed, plain_keys, plain_key_regex)
     )
+    # A regex stays in the footer, so one that covers a sealed value would make
+    # every later rewrite refuse the file.
+    covered = sorted(
+        key
+        for key in _sealed_keys(parsed)
+        if not _should_encrypt_value(key, set(), resolved_plain_regex_compiled)
+    )
+    if covered:
+        raise PlaintextPolicyError(
+            f"A plain-key regex matches value(s) that are already sealed: "
+            f"{', '.join(covered)}. `encrypt` never unseals: narrow the regex, or "
+            "unseal on purpose with `dotseal edit --plain-key-regex`."
+        )
     _strip_managed_comments(parsed)
     for record in parsed.records:
         if record.kind != "entry":
@@ -521,12 +629,7 @@ def encrypt_text(
     # inherit that policy and silently unseal it without an explicit --plain-key
     # from the user.  Keys in the policy that simply don't exist in this file
     # (forward-looking entries) are kept as-is.
-    encrypted_in_output: set[str] = {
-        r.key
-        for r in parsed.records
-        if r.kind == "entry" and crypto.is_encrypted_value(r.value)
-    }
-    written_plain_keys = resolved_plain_keys - encrypted_in_output
+    written_plain_keys = resolved_plain_keys - _sealed_keys(parsed)
 
     body = parser.serialize(parsed).rstrip("\n")
     parts = [BANNER]
@@ -588,7 +691,9 @@ def reencrypt_text(
     )
 
     resolved_plain_keys, resolved_plain_regex, resolved_plain_regex_compiled = (
-        _resolved_plaintext_policy(original, plain_keys, plain_key_regex)
+        check_policy_keeps_sealed(
+            original, plain_keys=plain_keys, plain_key_regex=plain_key_regex
+        )
     )
     parsed = parser.parse(cleartext)
     _strip_managed_comments(parsed)
@@ -679,9 +784,34 @@ def decrypt_to_dict(text: str, key_bytes: bytes) -> dict[str, str]:
 # --- Asymmetric (multi-recipient) transforms --------------------------------
 
 
-def _has_legacy_slots(recipients: list[dict[str, str]]) -> bool:
-    """True for X25519-only (``v=2``) slots; only they carry ``ephem``."""
-    return any("ephem" in r for r in recipients)
+def _is_legacy_slot(slot: dict[str, str]) -> bool:
+    """True for an X25519-only (``v=2``) slot; only those carry ``ephem``."""
+    return "ephem" in slot
+
+
+def _legacy_wrapping(recipients: list[dict[str, str]]) -> bool:
+    """True for a ``v=2`` slot list, False for ``v=3``.
+
+    Raises:
+        EncryptionError: if the list mixes both kinds.
+    """
+    kinds = {_is_legacy_slot(r) for r in recipients}
+    if len(kinds) > 1:
+        raise EncryptionError(
+            "The file mixes v=2 and v=3 recipient lines. Rebuild it with "
+            "`dotseal rotate`, or remove the stray line with `dotseal "
+            "rm-recipient` if there is only one."
+        )
+    return True in kinds
+
+
+def is_legacy_file(text: str) -> bool:
+    """True if ``text`` is wrapped for X25519-only (``v=2``) recipients.
+
+    Raises:
+        EncryptionError: if the file mixes ``v=2`` and ``v=3`` recipient lines.
+    """
+    return _legacy_wrapping(parse_recipients(parser.parse(text)))
 
 
 def _assemble_asym(
@@ -705,7 +835,7 @@ def _assemble_asym(
         lines.append(build_recipient_line(r["fp"], r["enc"], r.get("ephem")))
     lines.append(
         build_metadata_line_asym(
-            legacy=_has_legacy_slots(recipients),
+            legacy=_legacy_wrapping(recipients),
             plain_keys=plain_keys or set(),
             plain_key_regex=plain_key_regex or [],
         )
@@ -763,12 +893,7 @@ def encrypt_text_asymmetric(
         else:
             record.value = parser.format_value(record.value)
 
-    encrypted_in_output: set[str] = {
-        r.key
-        for r in parsed.records
-        if r.kind == "entry" and crypto.is_encrypted_value(r.value)
-    }
-    written_plain_keys = resolved_plain_keys - encrypted_in_output
+    written_plain_keys = resolved_plain_keys - _sealed_keys(parsed)
 
     recipients = [
         {"fp": crypto.recipient_fingerprint(pub), "enc": crypto.wrap_dek(pub, dek)}
@@ -789,18 +914,19 @@ def recover_data_key(parsed: parser.ParsedEnv, private_key: str) -> bytes:
         raise DecryptionError(
             "No recipient slots found. This file is not asymmetric or is corrupt."
         )
-    if crypto.is_legacy_private_key(private_key) != _has_legacy_slots(recipients):
+    legacy = crypto.is_legacy_private_key(private_key)
+    usable = [r for r in recipients if _is_legacy_slot(r) == legacy]
+    if not usable:
         raise RecipientNotFoundError(
             "This private key is of a different type than the file: dsk-prv- keys "
-            "open legacy v=2 files, dsk-pq-prv- keys open v=3 files. If the file "
-            "was just rotated, switch to your new key."
+            "open legacy v=2 files, dsk-pq-prv- keys open v=3 files. Use your new "
+            "key for a rotated file and your old key for one not yet rotated."
         )
     my_fp = crypto.recipient_fingerprint(
         crypto.public_key_str_from_private(private_key)
     )
     # Try the slot matching our fingerprint first, then fall back to the rest.
-    ordered = [r for r in recipients if r["fp"] == my_fp]
-    ordered += [r for r in recipients if r["fp"] != my_fp]
+    ordered = sorted(usable, key=lambda r: r["fp"] != my_fp)
     for r in ordered:
         try:
             return crypto.unwrap_dek(private_key, r["enc"], r.get("ephem"))
@@ -864,7 +990,9 @@ def reencrypt_text_asymmetric(
     )
 
     resolved_plain_keys, resolved_plain_regex, resolved_plain_regex_compiled = (
-        _resolved_plaintext_policy(original, plain_keys, plain_key_regex)
+        check_policy_keeps_sealed(
+            original, plain_keys=plain_keys, plain_key_regex=plain_key_regex
+        )
     )
     parsed = parser.parse(cleartext)
     _strip_managed_comments(parsed)
@@ -900,7 +1028,7 @@ def add_recipient_to_text(text: str, private_key: str, new_public_key: str) -> s
     parsed = parser.parse(text)
     dek = recover_data_key(parsed, private_key)
     recipients = parse_recipients(parsed)
-    if _has_legacy_slots(recipients):
+    if _legacy_wrapping(recipients):
         raise EncryptionError(
             "This file uses legacy X25519 wrapping (v=2), which takes no new "
             "recipients. Migrate it with `dotseal rotate --recipient "
@@ -1037,14 +1165,17 @@ def set_value(
         cleartext = decrypt_text(text, key_bytes)
 
     parsed = parser.parse(cleartext)
-    formatted = parser.format_value(value)
     found = False
     for record in parsed.records:
         if record.kind == "entry" and record.key == key:
-            record.value = formatted
+            record.value = value
             found = True
     if not found:
-        parsed.records.append(parser.Record(kind="entry", key=key, value=formatted))
+        parsed.records.append(parser.Record(kind="entry", key=key, value=value))
+    # Parsing unquoted every value; quote them all again before serializing.
+    for record in parsed.records:
+        if record.kind == "entry":
+            record.value = parser.format_value(record.value)
 
     updated_cleartext = parser.serialize(parsed)
 
@@ -1081,7 +1212,7 @@ def rotate_text(
             "This file is encrypted in asymmetric (multi-recipient) mode. "
             "Use rotate_text_asymmetric with recipient public keys instead."
         )
-    plain_keys, plain_key_regex = parse_plaintext_policy(parse_metadata(parsed))
+    plain_keys, plain_key_regex, _ = check_policy_keeps_sealed(parsed)
     cleartext = decrypt_text(text, old_key_bytes)
     return encrypt_text(
         cleartext,
@@ -1117,7 +1248,7 @@ def rotate_text_asymmetric(
         )
     if not recipient_public_keys:
         raise EncryptionError("At least one recipient public key is required.")
-    plain_keys, plain_key_regex = parse_plaintext_policy(parse_metadata(parsed))
+    plain_keys, plain_key_regex, _ = check_policy_keeps_sealed(parsed)
     cleartext = decrypt_text_asymmetric(text, private_key)
     return encrypt_text_asymmetric(
         cleartext,

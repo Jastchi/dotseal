@@ -39,6 +39,7 @@ Variable names containing a comma cannot be listed in `plain_keys` (the comma is
 
 Rules:
 
+- The footer is not authenticated, so it can never unseal a value by itself: a sealed value becomes cleartext only when `--plain-key` / `--plain-key-regex` names it. It does apply to new values; `set` and `edit` list what they wrote in cleartext.
 - A key is sealed unless it appears in `plain_keys` or matches any decoded `plain_re` pattern.
 - Omitted tokens mean "no names" / "no regexes" for that side of the policy.
 - Re-encrypting without `--plain-key` / `--plain-key-regex` CLI flags preserves the footer policy.
@@ -61,7 +62,8 @@ DEBUG=ENC[AES_GCM,data:...]
 
 - Values are encrypted **once** with a shared data key (DEK), so the body is identical regardless of how many recipients there are.
 - Each `# dotseal:recipient` line is the DEK wrapped for one recipient: `fp` is that recipient's public-key fingerprint and `enc` is the base64 HPKE (RFC 9180) output, a 1120-byte ML-KEM-768 + X25519 encapsulation followed by the sealed DEK. Suite: `MLKEM768_X25519`, HKDF-SHA256, AES-256-GCM; info `dotseal/dek-wrap/v3`.
-- The footer's `alg` / `v` is how dotseal auto-detects the mode on decrypt.
+- A file is treated as asymmetric if it has recipient lines or an asymmetric footer; an `ephem` token on the recipient lines marks `v=2`. Mixing both kinds of line is rejected on rewrite. An unknown `v=` is rejected.
+- Key encoding: the prefix, then base64 of the raw bytes. Public: 1184-byte ML-KEM-768 key, then 32-byte X25519 key. Private: 64-byte ML-KEM-768 seed, then 32-byte X25519 key. These keys are not interchangeable with other tools' hybrid keys.
 - `plain_keys` and `plain_re` use the same semantics as symmetric mode and are preserved across `add-recipient` / `rm-recipient`.
 
 ### Legacy `v=2`
