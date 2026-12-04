@@ -769,3 +769,14 @@ def test_cli_rotate_warns_on_recipient_count_change(project, capsys):
     )
     err = capsys.readouterr().err
     assert "recipient count changed" in err
+
+
+def test_cli_set_warns_that_a_legacy_file_is_not_post_quantum(project, capsys):
+    (project / ".env.enc").write_text(LEGACY_FILE)
+    assert main(["set", "NEW=x", "--private-key", LEGACY_PRIVATE]) == 0
+    assert "not post-quantum safe" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["A=1", "A=1\n", ""])
+def test_parse_handles_a_missing_final_newline(text):
+    assert [e.key for e in parser.parse(text).entries()] == (["A"] if text else [])
