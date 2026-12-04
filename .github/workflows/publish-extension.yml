@@ -18,7 +18,7 @@ jobs:
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         # Keep the write token out of .git/config while npm and vsce run; only
-        # the upload and push steps receive it.
+        # the upload step receives it.
         persist-credentials: false
 
     - name: Setup Node
@@ -26,11 +26,14 @@ jobs:
       with:
         node-version: 22
 
-    - name: Bump version in package.json
+    - name: Check the tag matches package.json
       working-directory: editors/vscode
       run: |
-        VERSION="${TAG#ext-v}"
-        npm version "$VERSION" --no-git-tag-version
+        VERSION="$(node -p 'require("./package.json").version')"
+        if [ "$TAG" != "ext-v$VERSION" ]; then
+          echo "::error::Tag $TAG does not match package.json version $VERSION"
+          exit 1
+        fi
 
     - name: Install dependencies
       working-directory: editors/vscode
@@ -53,14 +56,3 @@ jobs:
       run: gh release upload "$TAG" ./*.vsix
       env:
         GH_TOKEN: ${{ github.token }}
-
-    - name: Commit version bump
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        VERSION="${TAG#ext-v}"
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add editors/vscode/package.json editors/vscode/package-lock.json
-        git commit -m "chore: bump VS Code extension version to $VERSION"
-        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
