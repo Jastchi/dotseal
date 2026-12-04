@@ -15,6 +15,7 @@ import base64
 import contextlib
 import os
 import re
+import stat
 import tempfile
 
 from . import crypto, parser
@@ -22,6 +23,7 @@ from .exceptions import (
     DecryptionError,
     EncryptionError,
     KeyFingerprintMismatchError,
+    KeyManagementError,
     KeyNotFoundError,
     MasterKeyNotFoundError,
     PlaintextPolicyError,
@@ -80,6 +82,41 @@ def _find_file_upward(filename: str, start_dir: str | None = None) -> str | None
         current = parent
 
 
+def _read_discovered_key(path: str, error: type[KeyManagementError]) -> str:
+    """Read a key file found by upward search, refusing one another user planted.
+
+    The search can reach shared directories (``/tmp``, ``/Users/Shared``), so
+    the file must be owned by us (or root, for mounted secrets), not
+    world-writable, and reached through no symlink or extra hard link another
+    user could have created. The file is checked on the open descriptor, so the
+    file checked is the file read, and opened non-blocking so a planted FIFO
+    cannot hang us. Ownership is not checked on Windows (no POSIX uids).
+    """
+    if not hasattr(os, "geteuid"):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    trusted = (os.geteuid(), 0)
+    refusal = error(
+        f"Refusing to use {path}: another user could have placed it (it is "
+        "owned by someone else, writable by everyone, or linked in). If it is "
+        f"yours, fix its ownership and run `chmod 600`; otherwise pass the key "
+        "explicitly or set the environment variable."
+    )
+    if os.lstat(path).st_uid not in trusted:  # the link itself, if a symlink
+        raise refusal
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, encoding="utf-8") as fh:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid not in trusted
+            or st.st_mode & 0o002
+            or st.st_nlink != 1
+        ):
+            raise refusal
+        return fh.read().strip()
+
+
 def find_key_file(start_dir: str | None = None) -> str | None:
     """Return the path to a local key file, searching upward from ``start_dir``.
 
@@ -126,8 +163,7 @@ def resolve_master_key(
 
     path = find_key_file(search_dir)
     if path:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read().strip()
+        return _read_discovered_key(path, MasterKeyNotFoundError)
 
     raise MasterKeyNotFoundError(
         "No master key found. Provide one explicitly, set the "
@@ -174,8 +210,7 @@ def resolve_private_key(
 
     path = find_private_key_file(search_dir)
     if path:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read().strip()
+        return _read_discovered_key(path, PrivateKeyNotFoundError)
 
     raise PrivateKeyNotFoundError(
         "No recipient private key found. Provide one explicitly, set the "
@@ -345,7 +380,7 @@ def check_policy_keeps_sealed(
     asked = _compile_regexes([p for p in plain_key_regex or [] if p])
     unsealed = sorted(
         key
-        for key in _sealed_keys(original)
+        for key in sealed_keys(original)
         if not _should_encrypt_value(key, keys, compiled)
         and _should_encrypt_value(key, asked_keys, asked)
     )
@@ -359,7 +394,8 @@ def check_policy_keeps_sealed(
     return policy
 
 
-def _sealed_keys(parsed: parser.ParsedEnv) -> set[str]:
+def sealed_keys(parsed: parser.ParsedEnv) -> set[str]:
+    """Names whose value in ``parsed`` is an ``ENC[...]`` token."""
     return {
         r.key
         for r in parsed.records
@@ -601,7 +637,7 @@ def encrypt_text(
     # every later rewrite refuse the file.
     covered = sorted(
         key
-        for key in _sealed_keys(parsed)
+        for key in sealed_keys(parsed)
         if not _should_encrypt_value(key, set(), resolved_plain_regex_compiled)
     )
     if covered:
@@ -629,7 +665,7 @@ def encrypt_text(
     # inherit that policy and silently unseal it without an explicit --plain-key
     # from the user.  Keys in the policy that simply don't exist in this file
     # (forward-looking entries) are kept as-is.
-    written_plain_keys = resolved_plain_keys - _sealed_keys(parsed)
+    written_plain_keys = resolved_plain_keys - sealed_keys(parsed)
 
     body = parser.serialize(parsed).rstrip("\n")
     parts = [BANNER]
@@ -893,7 +929,7 @@ def encrypt_text_asymmetric(
         else:
             record.value = parser.format_value(record.value)
 
-    written_plain_keys = resolved_plain_keys - _sealed_keys(parsed)
+    written_plain_keys = resolved_plain_keys - sealed_keys(parsed)
 
     recipients = [
         {"fp": crypto.recipient_fingerprint(pub), "enc": crypto.wrap_dek(pub, dek)}
@@ -907,8 +943,20 @@ def encrypt_text_asymmetric(
     )
 
 
-def recover_data_key(parsed: parser.ParsedEnv, private_key: str) -> bytes:
-    """Recover the DEK from whichever recipient slot the private key can unwrap."""
+def recover_data_key(
+    parsed: parser.ParsedEnv, private_key: str, *, verify: bool = False
+) -> bytes:
+    """Recover the DEK from whichever recipient slot the private key can unwrap.
+
+    Slots are not bound to their file, so a slot copied in from another file
+    unwraps too. A slot whose DEK opens this file's sealed values always wins.
+    With ``verify`` (for callers that hand the DEK to someone else, like
+    add-recipient) no other DEK is accepted, and a file with no sealed values
+    is refused because nothing proves which file its DEK belongs to. Without
+    it, a DEK that opens the first sealed value is enough, and the first DEK
+    that unwraps is the fallback, so one damaged value does not block reading
+    the rest.
+    """
     recipients = parse_recipients(parsed)
     if not recipients:
         raise DecryptionError(
@@ -927,12 +975,49 @@ def recover_data_key(parsed: parser.ParsedEnv, private_key: str) -> bytes:
     )
     # Try the slot matching our fingerprint first, then fall back to the rest.
     ordered = sorted(usable, key=lambda r: r["fp"] != my_fp)
+    fallback: bytes | None = None
     for r in ordered:
         try:
-            return crypto.unwrap_dek(private_key, r["enc"], r.get("ephem"))
+            dek = crypto.unwrap_dek(private_key, r["enc"], r.get("ephem"))
         except DecryptionError:
             continue
-    raise RecipientNotFoundError("This private key is not a recipient of this file.")
+        if verify and not sealed_keys(parsed):
+            raise EncryptionError(
+                "This file has no sealed values, so its data key cannot be "
+                "verified. Use `dotseal rotate` with the full recipient list instead."
+            )
+        if _dek_opens_values(parsed, dek, first_only=not verify):
+            return dek
+        fallback = fallback or dek
+    if fallback is None:
+        raise RecipientNotFoundError(
+            "This private key is not a recipient of this file."
+        )
+    if verify:
+        raise DecryptionError(
+            "Your recipient slot does not match this file's values: the file "
+            "was tampered with or assembled from another file."
+        )
+    return fallback
+
+
+def _dek_opens_values(
+    parsed: parser.ParsedEnv, dek: bytes, *, first_only: bool = False
+) -> bool:
+    """True if ``dek`` decrypts every sealed value (vacuously true if none).
+
+    ``first_only`` checks just the first one: enough to tell another file's
+    DEK apart, without decrypting the whole file twice on every read.
+    """
+    try:
+        for entry in parsed.entries():
+            if crypto.is_encrypted_value(entry.value):
+                crypto.decrypt_value(dek, entry.value, aad=entry.key)
+                if first_only:
+                    break
+    except (DecryptionError, ValueError):
+        return False
+    return True
 
 
 def decrypt_text_asymmetric(text: str, private_key: str) -> str:
@@ -1026,7 +1111,7 @@ def add_recipient_to_text(text: str, private_key: str, new_public_key: str) -> s
     it can be re-wrapped for the new recipient.
     """
     parsed = parser.parse(text)
-    dek = recover_data_key(parsed, private_key)
+    dek = recover_data_key(parsed, private_key, verify=True)
     recipients = parse_recipients(parsed)
     if _legacy_wrapping(recipients):
         raise EncryptionError(

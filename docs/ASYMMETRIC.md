@@ -25,6 +25,10 @@ dotseal encrypt --recipient dsk-pq-pub-ALICE... --recipient dsk-pq-pub-BOB...
 dotseal decrypt --private-key-file .dotseal.prv
 
 # 4. Grant a new teammate access later (you must already be a recipient).
+#    Refused when your slot does not open the file's values (a slot copied in
+#    from another file) or when the file has no sealed values yet. It lists the
+#    variables it shares: check they belong to this file, because a writer can
+#    swap in another file's slot together with that file's values.
 dotseal add-recipient dsk-pq-pub-CAROL... .env.enc --private-key-file .dotseal.prv
 
 # 5. Revoke a teammate's slot.

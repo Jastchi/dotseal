@@ -510,6 +510,24 @@ def test_gitignore_covers_respects_negation_and_globs():
     assert _gitignore_covers("# comment\n*.key\n", ".dotseal.key")
 
 
+def test_gitignore_covers_follows_git_for_dir_only_and_leading_space():
+    from dotseal.cli import _gitignore_covers
+
+    # git applies "name/" to directories only and keeps leading spaces.
+    assert not _gitignore_covers(".dotseal.key/\n", ".dotseal.key")
+    assert not _gitignore_covers(" .dotseal.key\n", ".dotseal.key")
+    assert _gitignore_covers(".dotseal.key\n!.dotseal.key/\n", ".dotseal.key")
+    assert _gitignore_covers("/.dotseal.key  \n", ".dotseal.key")
+
+
+def test_init_appends_key_when_gitignore_has_only_dir_pattern(project, capsys):
+    gitignore = project / ".gitignore"
+    gitignore.write_text(".dotseal.key/\n")
+    assert main(["init"]) == 0
+    assert "already present" not in capsys.readouterr().out
+    assert gitignore.read_text().endswith("\n.dotseal.key\n")
+
+
 def test_ask_reopen_editor(project, monkeypatch):
     from dotseal.cli import _ask_reopen_editor
 

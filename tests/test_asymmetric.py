@@ -443,7 +443,7 @@ def test_cli_encrypt_decrypt_asymmetric_roundtrip(project):
     assert stat.S_IMODE((project / "out.env").stat().st_mode) == 0o600
 
 
-def test_cli_add_and_rm_recipient(project):
+def test_cli_add_and_rm_recipient(project, capsys):
     assert main(["keygen", "--out", "alice.prv"]) == 0
     assert main(["keygen", "--out", "bob.prv"]) == 0
     alice_pub = crypto.public_key_str_from_private(
@@ -461,6 +461,8 @@ def test_cli_add_and_rm_recipient(project):
         main(["add-recipient", bob_pub, ".env.enc", "--private-key-file", "alice.prv"])
         == 0
     )
+    # It names what Bob can now read, so a swapped-in file stands out.
+    assert "can now read: FOO" in capsys.readouterr().out
     assert (
         main(["decrypt", ".env.enc", "bob_out.env", "--private-key-file", "bob.prv"])
         == 0

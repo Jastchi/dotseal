@@ -5,4 +5,5 @@ test-project/**
 esbuild.mjs
 tsconfig.json
 vitest.config.ts
-*.map
+**/*.map
+scripts/**

@@ -31,6 +31,46 @@ def test_find_key_file_walks_up_to_parent(tmp_path):
     assert core.find_key_file(str(subdir)) == str(tmp_path / core.KEY_FILE_NAME)
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX ownership only")
+def test_discovered_key_writable_by_everyone_is_refused(tmp_path, monkeypatch):
+    monkeypatch.delenv(core.ENV_VAR_NAME, raising=False)
+    key = tmp_path / core.KEY_FILE_NAME
+    key.write_text(crypto.generate_master_key())
+    key.chmod(0o666)
+    subdir = tmp_path / "victimproj"
+    subdir.mkdir()
+    with pytest.raises(MasterKeyNotFoundError, match="Refusing to use"):
+        core.resolve_master_key(search_dir=str(subdir))
+    key.chmod(0o664)  # group-writable is the user's choice of group, not a plant
+    assert core.resolve_master_key(search_dir=str(subdir)) == key.read_text()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX ownership only")
+def test_discovered_key_hard_linked_in_is_refused(tmp_path, monkeypatch):
+    # Another user can hard-link a file we own into a shared directory.
+    monkeypatch.delenv(core.ENV_VAR_NAME, raising=False)
+    real = tmp_path / "known.key"
+    real.write_text(crypto.generate_master_key())
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.link(real, shared / core.KEY_FILE_NAME)
+    with pytest.raises(MasterKeyNotFoundError, match="Refusing to use"):
+        core.resolve_master_key(search_dir=str(shared))
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="POSIX ownership only; root-owned keys are trusted by design",
+)
+def test_discovered_key_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    monkeypatch.delenv(core.PRIVATE_ENV_VAR_NAME, raising=False)
+    (tmp_path / core.PRIVATE_KEY_FILE_NAME).write_text("dsk-pq-prv-x")
+    owner = os.stat(tmp_path).st_uid
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    with pytest.raises(PrivateKeyNotFoundError, match="Refusing to use"):
+        core.resolve_private_key(search_dir=str(tmp_path))
+
+
 # --- resolve_master_key ------------------------------------------------------
 
 
@@ -406,6 +446,46 @@ def test_add_recipient_already_present_is_idempotent():
     enc = core.encrypt_text_asymmetric("FOO=bar\n", [pub])
     enc2 = core.add_recipient_to_text(enc, priv, pub)
     assert len(core.parse_recipients(parser.parse(enc2))) == 1
+
+
+def _slots(text):
+    return [
+        line for line in text.splitlines() if line.startswith(core.RECIPIENT_PREFIX)
+    ]
+
+
+def test_add_recipient_does_not_share_a_slot_replayed_from_another_file():
+    # A keyless writer copies alice's slot from prod into dev, then asks alice
+    # to add them to dev: that must not hand over prod's data key.
+    alice_priv, alice_pub = crypto.generate_recipient_keypair()
+    _, bob_pub = crypto.generate_recipient_keypair()
+    carol_priv, carol_pub = crypto.generate_recipient_keypair()
+    prod = core.encrypt_text_asymmetric("DB_PASSWORD=prod\n", [alice_pub])
+    dev = core.encrypt_text_asymmetric("DEV_TOKEN=dev\n", [alice_pub, bob_pub])
+    (prod_slot,) = _slots(prod)
+    alice_dev_slot, _bob_dev_slot = _slots(dev)
+
+    # Replayed slot ahead of alice's real one: the real one is used instead.
+    tampered = dev.replace(alice_dev_slot, f"{prod_slot}\n{alice_dev_slot}")
+    assert core.decrypt_to_dict_asymmetric(tampered, alice_priv) == {"DEV_TOKEN": "dev"}
+    out = core.add_recipient_to_text(tampered, alice_priv, carol_pub)
+    assert core.decrypt_to_dict_asymmetric(out, carol_priv) == {"DEV_TOKEN": "dev"}
+    carol_slot = _slots(out)[-1]
+    with pytest.raises(DecryptionError):
+        core.decrypt_to_dict_asymmetric(prod.replace(prod_slot, carol_slot), carol_priv)
+
+    # Replayed slot in place of alice's real one: refused outright.
+    swapped = dev.replace(alice_dev_slot, prod_slot)
+    with pytest.raises(DecryptionError, match="does not match"):
+        core.add_recipient_to_text(swapped, alice_priv, carol_pub)
+
+
+def test_add_recipient_refuses_file_without_sealed_values():
+    priv, pub = crypto.generate_recipient_keypair()
+    _, other_pub = crypto.generate_recipient_keypair()
+    enc = core.encrypt_text_asymmetric("PUBLIC=ok\n", [pub], plain_keys=["PUBLIC"])
+    with pytest.raises(EncryptionError, match="no sealed values"):
+        core.add_recipient_to_text(enc, priv, other_pub)
 
 
 # --- remove_recipient not-found raises ---------------------------------------

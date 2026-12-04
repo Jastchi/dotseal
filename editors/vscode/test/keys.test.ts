@@ -33,6 +33,39 @@ describe("keys", () => {
     expect(findKeyFile(nested)).toBe(path.join(tmpDir, ".dotseal.key"));
   });
 
+  it.skipIf(process.platform === "win32")(
+    "resolveMasterKey refuses a discovered key writable by everyone",
+    () => {
+      const key = path.join(tmpDir, ".dotseal.key");
+      fs.writeFileSync(key, keyString);
+      fs.chmodSync(key, 0o666);
+      const nested = path.join(tmpDir, "victimproj");
+      fs.mkdirSync(nested);
+
+      expect(() => resolveMasterKey(nested)).toThrow(/Refusing to use/);
+      fs.chmodSync(key, 0o664);
+      expect(resolveMasterKey(nested)).toBe(keyString);
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("resolveMasterKey refuses a hard-linked key", () => {
+    const real = path.join(tmpDir, "real.key");
+    fs.writeFileSync(real, keyString);
+    const nested = path.join(tmpDir, "victimproj");
+    fs.mkdirSync(nested);
+    fs.linkSync(real, path.join(nested, ".dotseal.key"));
+
+    expect(() => resolveMasterKey(nested)).toThrow(/Refusing to use/);
+  });
+
+  it("resolveMasterKey refuses rather than skip a workspace-only keyFile", () => {
+    process.env.DOTSEAL_MASTER_KEY = keyString;
+
+    expect(() => resolveMasterKey(tmpDir, { ignoredWorkspaceKeyFile: "./proj.key" })).toThrow(
+      /workspace settings/
+    );
+  });
+
   it("findKeyFile returns undefined when no key exists", () => {
     expect(findKeyFile(tmpDir)).toBeUndefined();
   });
