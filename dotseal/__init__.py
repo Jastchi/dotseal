@@ -54,8 +54,10 @@ from .exceptions import (
     KeyNotFoundError,
     MasterKeyNotFoundError,
     ParseError,
+    PlaintextPolicyError,
     PrivateKeyNotFoundError,
     RecipientNotFoundError,
+    UnsupportedFormatError,
 )
 from .loader import load_env
 
@@ -76,8 +78,10 @@ __all__ = [
     "KeyNotFoundError",
     "MasterKeyNotFoundError",
     "ParseError",
+    "PlaintextPolicyError",
     "PrivateKeyNotFoundError",
     "RecipientNotFoundError",
+    "UnsupportedFormatError",
     "__version__",
     "add_recipient_to_text",
     "decrypt_text",

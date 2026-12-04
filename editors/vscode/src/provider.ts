@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 import {
   decryptText,
   encryptText,
+  newCleartextKeys,
   reencryptText,
   SelectiveEncryptionOptions
 } from "./dotseal/core";
@@ -108,6 +109,12 @@ export class DotsealFsProvider implements vscode.FileSystemProvider {
           // best effort cleanup
         }
         throw error;
+      }
+      const exposed = newCleartextKeys(original ?? "", encrypted);
+      if (exposed.length > 0) {
+        void vscode.window.showWarningMessage(
+          `dotseal: written in cleartext by the plaintext policy: ${exposed.join(", ")}`
+        );
       }
       this.emitter.fire([
         { type: exists ? vscode.FileChangeType.Changed : vscode.FileChangeType.Created, uri }

@@ -17,5 +17,5 @@ If you are new to the project, read `../README.md` first, then use this index fo
 - [Key Management](KEY_MANAGEMENT.md): key resolution order, rotation, and handling practices.
 - [Asymmetric Mode](ASYMMETRIC.md): multi-recipient workflow and revocation caveats.
 - [CI/CD](DEPLOYMENT.md): GitHub Actions, Docker, and Kubernetes examples.
-- [File Format](FILE_FORMAT.md): `v=1` / `v=2` encrypted `.env` layout and metadata.
+- [File Format](FILE_FORMAT.md): `v=1` / `v=3` (and legacy `v=2`) encrypted `.env` layout and metadata.
 - [Editor Integration](EDITORS.md): installing the VS Code / Cursor extension.

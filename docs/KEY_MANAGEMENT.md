@@ -78,7 +78,7 @@ dotseal decrypt /tmp/test.enc /tmp/test.env
 
 ```bash
 # 1. Remove the departing teammate's slot
-dotseal rm-recipient .env.enc dsk-pub-THEIR_FINGERPRINT
+dotseal rm-recipient THEIR_PUBLIC_KEY_OR_FINGERPRINT .env.enc
 
 # 2. Collect the remaining teammates' public keys in recipients.txt (one per line)
 # 3. Rotate: fresh DEK, wrapped only for the remaining recipients

@@ -5,7 +5,7 @@ Commit only `.env.enc`, inject key material from your platform's secret store, a
 Use the environment variable that matches your file mode:
 
 - Symmetric (`v=1`): `DOTSEAL_MASTER_KEY`
-- Asymmetric (`v=2`): `DOTSEAL_PRIVATE_KEY`
+- Asymmetric (`v=3`, legacy `v=2`): `DOTSEAL_PRIVATE_KEY`
 
 ## GitHub Actions (symmetric example)
 

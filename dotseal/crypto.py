@@ -16,13 +16,15 @@ Asymmetric scheme (multi-recipient, opt-in)
 * Envelope:      a random 32-byte *data key* (DEK) encrypts the values exactly
                  like the symmetric path. The DEK itself is then *wrapped*
                  once per recipient.
-* Wrapping:      X25519 ECDH (the same primitive ``age`` uses) -> HKDF-SHA256
-                 -> AES-256-GCM. A fresh ephemeral key pair is generated per
-                 wrap, so the wrapped DEK is non-deterministic and forward-ish.
-* Keys:          recipients hold an X25519 key pair. The public key
-                 (``dsk-pub-...``) is safe to commit/share; the private key
-                 (``dsk-prv-...``) stays secret. No secret is ever transported
-                 between developers.
+* Wrapping:      HPKE (RFC 9180) with the post-quantum hybrid KEM
+                 ML-KEM-768 + X25519 (X-Wing), HKDF-SHA256 and AES-256-GCM.
+                 An attacker has to break both halves of the KEM.
+* Keys:          the public key (``dsk-pq-pub-...``) is safe to commit/share;
+                 the private key (``dsk-pq-prv-...``) stays secret. No secret
+                 is ever transported between developers.
+* Legacy:        files written with X25519-only wrapping (``dsk-pub-...`` /
+                 ``dsk-prv-...`` keys) can still be decrypted, but nothing
+                 new is wrapped that way.
 
 Nothing here shells out to external binaries (age/gpg/openssl/sops). It is pure
 Python on top of the ``cryptography`` package.
@@ -32,26 +34,27 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import os
+from collections.abc import Iterator
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
+from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, hpke
+from cryptography.hazmat.primitives.asymmetric.mlkem import (
+    MLKEM768PrivateKey,
+    MLKEM768PublicKey,
+)
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
 )
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
-)
 
 from .exceptions import (
     DecryptionError,
+    DotsealError,
     EncryptionError,
     InvalidMasterKeyError,
     InvalidRecipientKeyError,
@@ -60,8 +63,11 @@ from .exceptions import (
 # --- Format constants -------------------------------------------------------
 
 ALGORITHM = "AES_GCM"
-ALGORITHM_ASYM = "AES_GCM+X25519"
+ALGORITHM_ASYM = "AES_GCM+MLKEM768X25519"
+ALGORITHM_ASYM_LEGACY = "AES_GCM+X25519"
 KEY_SIZE = 32  # AES-256 (and the X25519 key/DEK size)
+_MLKEM_SEED_SIZE = 64
+_MLKEM_PUBLIC_SIZE = 1184
 NONCE_SIZE = 12  # 96-bit nonce recommended for GCM
 
 ENC_PREFIX = f"ENC[{ALGORITHM},data:"
@@ -69,14 +75,21 @@ ENC_SUFFIX = "]"
 
 # Human-recognizable prefixes so a key's role is obvious at a glance and the two
 # halves of a pair can never be confused for one another.
-PUBKEY_PREFIX = "dsk-pub-"
-PRIVKEY_PREFIX = "dsk-prv-"
+PUBKEY_PREFIX = "dsk-pq-pub-"
+PRIVKEY_PREFIX = "dsk-pq-prv-"
+LEGACY_PUBKEY_PREFIX = "dsk-pub-"
+LEGACY_PRIVKEY_PREFIX = "dsk-prv-"
 
 # Domain separation strings so a public fingerprint can never be confused with
 # any other hash of the key material.
 _FINGERPRINT_DOMAIN = b"dotseal/key-fingerprint/v1"
 _RECIPIENT_FP_DOMAIN = b"dotseal/recipient-fingerprint/v1"
-_DEK_WRAP_INFO = b"dotseal/dek-wrap/v1"
+_LEGACY_DEK_WRAP_INFO = b"dotseal/dek-wrap/v1"
+_DEK_WRAP_INFO = b"dotseal/dek-wrap/v3"
+
+_HPKE_SUITE = hpke.Suite(
+    hpke.KEM.MLKEM768_X25519, hpke.KDF.HKDF_SHA256, hpke.AEAD.AES_256_GCM
+)
 
 
 # --- Helpers ----------------------------------------------------------------
@@ -199,26 +212,37 @@ def decrypt_value(key_bytes: bytes, token: str, *, aad: str) -> str:
     return plaintext.decode("utf-8")
 
 
-# --- Asymmetric recipient keys (X25519) -------------------------------------
+# --- Asymmetric recipient keys ----------------------------------------------
+
+
+@contextlib.contextmanager
+def _mlkem_backend() -> Iterator[None]:
+    """Report a ``cryptography`` build without ML-KEM as a ``DotsealError``."""
+    try:
+        yield
+    except UnsupportedAlgorithm as exc:
+        raise DotsealError(
+            f"{exc} Install a `cryptography` build with ML-KEM (the PyPI wheels)."
+        ) from exc
 
 
 def generate_recipient_keypair() -> tuple[str, str]:
-    """Generate a fresh X25519 recipient key pair.
+    """Generate a fresh ML-KEM-768 + X25519 recipient key pair.
 
     Returns:
-        ``(private_key, public_key)`` as ``dsk-prv-...`` / ``dsk-pub-...``
+        ``(private_key, public_key)`` as ``dsk-pq-prv-...`` / ``dsk-pq-pub-...``
         base64 strings. The public key is safe to share/commit; the private key
         must be kept secret.
     """
-    private = X25519PrivateKey.generate()
-    priv_raw = private.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-    pub_raw = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    priv_str = PRIVKEY_PREFIX + base64.b64encode(priv_raw).decode("ascii")
-    pub_str = PUBKEY_PREFIX + base64.b64encode(pub_raw).decode("ascii")
-    return priv_str, pub_str
+    with _mlkem_backend():
+        mlkem = MLKEM768PrivateKey.generate()
+    x25519 = X25519PrivateKey.generate()
+    priv_raw = mlkem.private_bytes_raw() + x25519.private_bytes_raw()
+    private = PRIVKEY_PREFIX + base64.b64encode(priv_raw).decode("ascii")
+    return private, public_key_str_from_private(private)
 
 
-def _decode_key_body(value: str, prefix: str, role: str) -> bytes:
+def _decode_key_body(value: str, prefix: str, size: int, role: str) -> bytes:
     if not isinstance(value, str):
         raise InvalidRecipientKeyError(f"{role} key must be a string.")
     cleaned = value.strip()
@@ -231,30 +255,82 @@ def _decode_key_body(value: str, prefix: str, role: str) -> bytes:
         raw = base64.b64decode(cleaned[len(prefix) :], validate=True)
     except (binascii.Error, ValueError) as exc:
         raise InvalidRecipientKeyError(f"{role} key is not valid base64.") from exc
-    if len(raw) != KEY_SIZE:
+    if len(raw) != size:
         raise InvalidRecipientKeyError(
-            f"{role} key must decode to {KEY_SIZE} bytes (got {len(raw)})."
+            f"{role} key must decode to {size} bytes (got {len(raw)})."
         )
     return raw
 
 
-def load_recipient_public_key(value: str) -> X25519PublicKey:
-    """Parse a ``dsk-pub-...`` string into an X25519 public key object."""
-    raw = _decode_key_body(value, PUBKEY_PREFIX, "Public")
-    return X25519PublicKey.from_public_bytes(raw)
+def is_public_key(value: str) -> bool:
+    """True if ``value`` looks like a recipient public key (current or legacy)."""
+    return value.strip().startswith((PUBKEY_PREFIX, LEGACY_PUBKEY_PREFIX))
 
 
-def load_recipient_private_key(value: str) -> X25519PrivateKey:
-    """Parse a ``dsk-prv-...`` string into an X25519 private key object."""
-    raw = _decode_key_body(value, PRIVKEY_PREFIX, "Private")
+def _is_legacy_public_key(value: str) -> bool:
+    return isinstance(value, str) and value.strip().startswith(LEGACY_PUBKEY_PREFIX)
+
+
+def is_legacy_private_key(value: str) -> bool:
+    return isinstance(value, str) and value.strip().startswith(LEGACY_PRIVKEY_PREFIX)
+
+
+def _public_key_bytes(value: str) -> bytes:
+    """Raw bytes of a public key of either kind."""
+    if _is_legacy_public_key(value):
+        return _decode_key_body(value, LEGACY_PUBKEY_PREFIX, KEY_SIZE, "Public")
+    return _decode_key_body(
+        value, PUBKEY_PREFIX, _MLKEM_PUBLIC_SIZE + KEY_SIZE, "Public"
+    )
+
+
+def load_recipient_public_key(value: str) -> hpke.MLKEM768X25519PublicKey:
+    """Parse a ``dsk-pq-pub-...`` string into a hybrid public key object."""
+    if _is_legacy_public_key(value):
+        raise InvalidRecipientKeyError(
+            f"{LEGACY_PUBKEY_PREFIX}... is a legacy X25519 key, which is not "
+            "post-quantum safe. Its owner needs a new key from `dotseal keygen`."
+        )
+    raw = _public_key_bytes(value)
+    try:
+        with _mlkem_backend():
+            x25519 = X25519PublicKey.from_public_bytes(raw[_MLKEM_PUBLIC_SIZE:])
+            # A low-order point only fails at exchange time; fail here instead.
+            X25519PrivateKey.generate().exchange(x25519)
+            return hpke.MLKEM768X25519PublicKey(
+                MLKEM768PublicKey.from_public_bytes(raw[:_MLKEM_PUBLIC_SIZE]), x25519
+            )
+    except ValueError as exc:
+        raise InvalidRecipientKeyError("Public key is not a valid key.") from exc
+
+
+def _load_private_parts(value: str) -> tuple[MLKEM768PrivateKey, X25519PrivateKey]:
+    raw = _decode_key_body(
+        value, PRIVKEY_PREFIX, _MLKEM_SEED_SIZE + KEY_SIZE, "Private"
+    )
+    with _mlkem_backend():
+        mlkem = MLKEM768PrivateKey.from_seed_bytes(raw[:_MLKEM_SEED_SIZE])
+    return mlkem, X25519PrivateKey.from_private_bytes(raw[_MLKEM_SEED_SIZE:])
+
+
+def _load_legacy_private_key(value: str) -> X25519PrivateKey:
+    raw = _decode_key_body(value, LEGACY_PRIVKEY_PREFIX, KEY_SIZE, "Private")
     return X25519PrivateKey.from_private_bytes(raw)
 
 
 def public_key_str_from_private(value: str) -> str:
-    """Derive the ``dsk-pub-...`` string that matches a ``dsk-prv-...`` string."""
-    private = load_recipient_private_key(value)
-    pub_raw = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    return PUBKEY_PREFIX + base64.b64encode(pub_raw).decode("ascii")
+    """Derive the public key string that matches a private key string."""
+    if is_legacy_private_key(value):
+        prefix = LEGACY_PUBKEY_PREFIX
+        raw = _load_legacy_private_key(value).public_key().public_bytes_raw()
+    else:
+        prefix = PUBKEY_PREFIX
+        mlkem, x25519 = _load_private_parts(value)
+        raw = (
+            mlkem.public_key().public_bytes_raw()
+            + x25519.public_key().public_bytes_raw()
+        )
+    return prefix + base64.b64encode(raw).decode("ascii")
 
 
 def recipient_fingerprint(public_key: str) -> str:
@@ -263,7 +339,7 @@ def recipient_fingerprint(public_key: str) -> str:
     Used to label recipient slots in the file so the right wrapped DEK can be
     located quickly without trial-decrypting every slot.
     """
-    raw = _decode_key_body(public_key, PUBKEY_PREFIX, "Public")
+    raw = _public_key_bytes(public_key)
     digest = hashlib.sha256(_RECIPIENT_FP_DOMAIN + raw).digest()
     return digest[:8].hex()
 
@@ -276,69 +352,57 @@ def generate_data_key() -> bytes:
     return os.urandom(KEY_SIZE)
 
 
-def _wrap_key(ephem_pub_raw: bytes, recipient_pub_raw: bytes, shared: bytes) -> bytes:
-    """Derive the AES key that wraps the DEK for one recipient.
-
-    The HKDF salt binds both the ephemeral and recipient public keys (as ``age``
-    does), so a wrapped DEK cannot be transplanted onto a different recipient.
-    """
-    return HKDF(
-        algorithm=hashes.SHA256(),
-        length=KEY_SIZE,
-        salt=ephem_pub_raw + recipient_pub_raw,
-        info=_DEK_WRAP_INFO,
-    ).derive(shared)
-
-
-def wrap_dek(recipient_public: X25519PublicKey, dek: bytes) -> tuple[str, str]:
-    """Wrap ``dek`` for a single recipient via ephemeral-static ECDH.
+def wrap_dek(public_key: str, dek: bytes) -> str:
+    """Wrap ``dek`` for a single recipient.
 
     Returns:
-        ``(ephemeral_public_b64, wrapped_dek_b64)`` -- both base64 ASCII. The
-        ephemeral public key lets the recipient reconstruct the shared secret.
+        base64 of the HPKE output (KEM encapsulation followed by the sealed DEK).
     """
-    ephemeral = X25519PrivateKey.generate()
-    ephem_pub_raw = ephemeral.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    recipient_pub_raw = recipient_public.public_bytes(Encoding.Raw, PublicFormat.Raw)
-    shared = ephemeral.exchange(recipient_public)
-    wrap_key = _wrap_key(ephem_pub_raw, recipient_pub_raw, shared)
-    nonce = os.urandom(NONCE_SIZE)
+    recipient = load_recipient_public_key(public_key)
     try:
-        wrapped = AESGCM(wrap_key).encrypt(nonce, dek, None)
+        wrapped = _HPKE_SUITE.encrypt(dek, recipient, info=_DEK_WRAP_INFO)
     except Exception as exc:  # pragma: no cover - defensive
         raise EncryptionError(f"Failed to wrap data key: {exc}") from exc
-    ephem_b64 = base64.b64encode(ephem_pub_raw).decode("ascii")
-    wrapped_b64 = base64.b64encode(nonce + wrapped).decode("ascii")
-    return ephem_b64, wrapped_b64
+    return base64.b64encode(wrapped).decode("ascii")
 
 
 def unwrap_dek(
-    recipient_private: X25519PrivateKey,
-    ephemeral_public_b64: str,
-    wrapped_dek_b64: str,
+    private_key: str, wrapped_dek_b64: str, ephemeral_public_b64: str | None = None
 ) -> bytes:
     """Recover a DEK from one recipient slot. Raises ``DecryptionError`` on miss.
+
+    ``ephemeral_public_b64`` is only present in legacy X25519 slots.
 
     A ``DecryptionError`` here simply means this slot was not wrapped for the
     supplied private key (or the data is corrupt); callers may try other slots.
     """
+    legacy_slot = ephemeral_public_b64 is not None
+    if legacy_slot != is_legacy_private_key(private_key):
+        raise DecryptionError("Private key and recipient slot are of different types.")
     try:
-        ephem_pub_raw = base64.b64decode(ephemeral_public_b64, validate=True)
         blob = base64.b64decode(wrapped_dek_b64, validate=True)
+        ephem_pub_raw = base64.b64decode(ephemeral_public_b64 or "", validate=True)
     except (binascii.Error, ValueError) as exc:
         raise DecryptionError("Corrupted recipient slot: invalid base64.") from exc
-    if len(ephem_pub_raw) != KEY_SIZE or len(blob) <= NONCE_SIZE:
-        raise DecryptionError("Corrupted recipient slot: wrong field length.")
-    ephemeral_public = X25519PublicKey.from_public_bytes(ephem_pub_raw)
-    recipient_pub_raw = recipient_private.public_key().public_bytes(
-        Encoding.Raw, PublicFormat.Raw
-    )
-    shared = recipient_private.exchange(ephemeral_public)
-    wrap_key = _wrap_key(ephem_pub_raw, recipient_pub_raw, shared)
-    nonce, ciphertext = blob[:NONCE_SIZE], blob[NONCE_SIZE:]
     try:
-        return AESGCM(wrap_key).decrypt(nonce, ciphertext, None)
-    except InvalidTag as exc:
+        if legacy_slot:
+            return _unwrap_legacy(private_key, ephem_pub_raw, blob)
+        key = hpke.MLKEM768X25519PrivateKey(*_load_private_parts(private_key))
+        return _HPKE_SUITE.decrypt(blob, key, info=_DEK_WRAP_INFO)
+    except (InvalidTag, ValueError) as exc:
         raise DecryptionError(
             "This private key cannot unwrap this recipient slot."
         ) from exc
+
+
+def _unwrap_legacy(private_key: str, ephem_pub_raw: bytes, blob: bytes) -> bytes:
+    """X25519 ECDH -> HKDF-SHA256 -> AES-256-GCM, salted with both public keys."""
+    private = _load_legacy_private_key(private_key)
+    shared = private.exchange(X25519PublicKey.from_public_bytes(ephem_pub_raw))
+    wrap_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=KEY_SIZE,
+        salt=ephem_pub_raw + private.public_key().public_bytes_raw(),
+        info=_LEGACY_DEK_WRAP_INFO,
+    ).derive(shared)
+    return AESGCM(wrap_key).decrypt(blob[:NONCE_SIZE], blob[NONCE_SIZE:], None)

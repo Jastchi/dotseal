@@ -33,10 +33,10 @@ class InvalidMasterKeyError(KeyManagementError):
 
 
 class InvalidRecipientKeyError(KeyManagementError):
-    """Raised when an X25519 recipient public/private key is malformed.
+    """Raised when a recipient public/private key is malformed.
 
-    Covers a missing ``dsk-pub-``/``dsk-prv-`` prefix, invalid base64, or the
-    wrong decoded length for an X25519 key.
+    Covers a wrong key prefix (including a legacy public key used for new
+    encryption), invalid base64, or the wrong decoded length.
     """
 
 
@@ -58,6 +58,14 @@ class DecryptionError(DotsealError):
 
 class EncryptionError(DotsealError):
     """Raised when a value cannot be encrypted."""
+
+
+class PlaintextPolicyError(EncryptionError):
+    """Raised when a file's own policy would turn a sealed value into cleartext."""
+
+
+class UnsupportedFormatError(DotsealError):
+    """Raised for a file written in a format version this release does not know."""
 
 
 class ParseError(DotsealError):

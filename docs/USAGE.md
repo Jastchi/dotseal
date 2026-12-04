@@ -37,12 +37,12 @@ print(os.getenv("DATABASE_URL"))
 
 - `override=False` (default): existing process variables win.
 - `override=True`: decrypted values overwrite process variables.
-- Mode is auto-detected from metadata (`v=1` symmetric, `v=2` asymmetric).
+- Mode is auto-detected from metadata (`v=1` symmetric, `v=3` asymmetric, `v=2` legacy asymmetric).
 
 Asymmetric runtime example:
 
 ```bash
-export DOTSEAL_PRIVATE_KEY="dsk-prv-..."
+export DOTSEAL_PRIVATE_KEY="dsk-pq-prv-..."
 python -c "from dotseal import load_env; load_env('.env.enc')"
 ```
 
@@ -52,6 +52,7 @@ python -c "from dotseal import load_env; load_env('.env.enc')"
 | --- | --- |
 | `init` | Generate symmetric master key (`.dotseal.key`) |
 | `keygen` | Generate asymmetric recipient keypair |
+| `pubkey` | Print the public key for your private key |
 | `encrypt [in] [out]` | Encrypt values (`.env` -> `.env.enc` by default) |
 | `decrypt [in] [out]` | Decrypt values (`.env.enc` -> `.env` by default) |
 | `edit [file]` | Edit encrypted file safely in `$EDITOR` |
@@ -77,10 +78,10 @@ dotseal decrypt out.enc secrets.env
 
 # Override key lookup (see Key Management for resolution order)
 dotseal encrypt --key-file /run/secrets/dotseal.key
-dotseal decrypt --private-key "dsk-prv-..."
+dotseal decrypt --private-key "dsk-pq-prv-..."
 
 # Asymmetric encrypt for multiple recipients
-dotseal encrypt -r dsk-pub-alice... -r dsk-pub-bob...
+dotseal encrypt -r dsk-pq-pub-alice... -r dsk-pq-pub-bob...
 dotseal encrypt --recipients-file team-pubkeys.txt
 
 # Selective encryption: keep some keys readable in the committed file
@@ -92,7 +93,7 @@ dotseal edit
 dotseal edit staging.env.enc --plain-key FEATURE_FLAG
 
 # Recipient management (asymmetric files only)
-dotseal add-recipient dsk-pub-newhire... .env.enc
+dotseal add-recipient dsk-pq-pub-newhire... .env.enc
 dotseal rm-recipient 3f2a1b9c .env.enc   # fingerprint or full public key
 ```
 
@@ -112,9 +113,9 @@ Resolution order when flags are omitted: `--key` → `--key-file` → `DOTSEAL_M
 
 | Flag | Behavior |
 | --- | --- |
-| `--private-key` | Recipient private key (`dsk-prv-…`). Overrides env var and key file. |
+| `--private-key` | Recipient private key (`dsk-pq-prv-…`). Overrides env var and key file. |
 | `--private-key-file` | Explicit path to a private key file. Error if missing. Otherwise `.dotseal.prv` is discovered upward. |
-| `-r` / `--recipient` | Recipient public key (`dsk-pub-…`). Repeatable. Passing any recipient switches `encrypt` / `edit` to asymmetric mode. |
+| `-r` / `--recipient` | Recipient public key (`dsk-pq-pub-…`). Repeatable. Passing any recipient switches `encrypt` / `edit` to asymmetric mode. |
 | `--recipients-file` | One public key per line (`#` comments allowed). Combined with `-r`. |
 | `--print` (`keygen` only) | Print private + public keys to stdout; do not write `.dotseal.prv`. |
 | `--out` (`keygen` only) | Where to write the private key (default: `.dotseal.prv` in the current directory). |
@@ -164,6 +165,11 @@ warning listing the affected key names before writing.
 | Encrypt new cleartext keys under an updated policy | `dotseal encrypt` (on `.env` or a partially encrypted file) |
 | Make a previously **plaintext** key encrypted | `dotseal encrypt --plain-key …` or `dotseal edit --plain-key …` |
 | Make a previously **encrypted** key plaintext | `dotseal decrypt`, edit `.env`, then `dotseal encrypt --plain-key …`, **or** `dotseal edit --plain-key …` |
+
+The footer policy never unseals a value on its own. If it marks a sealed value as
+plaintext (for example because someone edited the line), `set`, `edit` and `rotate`
+stop with an error. `encrypt` likewise refuses a regex that matches a sealed value.
+`encrypt`, `set` and `edit` list values left in cleartext that you did not ask for.
 
 `dotseal edit` decrypts to a temp file, applies the policy on save, and can both seal
 and unseal keys. Re-running `encrypt` alone cannot downgrade `ENC[…]` back to plain.
