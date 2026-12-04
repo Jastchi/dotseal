@@ -37,12 +37,12 @@ print(os.getenv("DATABASE_URL"))
 
 - `override=False` (default): existing process variables win.
 - `override=True`: decrypted values overwrite process variables.
-- Mode is auto-detected from metadata (`v=1` symmetric, `v=2` asymmetric).
+- Mode is auto-detected from metadata (`v=1` symmetric, `v=3` asymmetric, `v=2` legacy asymmetric).
 
 Asymmetric runtime example:
 
 ```bash
-export DOTSEAL_PRIVATE_KEY="dsk-prv-..."
+export DOTSEAL_PRIVATE_KEY="dsk-pq-prv-..."
 python -c "from dotseal import load_env; load_env('.env.enc')"
 ```
 
@@ -77,10 +77,10 @@ dotseal decrypt out.enc secrets.env
 
 # Override key lookup (see Key Management for resolution order)
 dotseal encrypt --key-file /run/secrets/dotseal.key
-dotseal decrypt --private-key "dsk-prv-..."
+dotseal decrypt --private-key "dsk-pq-prv-..."
 
 # Asymmetric encrypt for multiple recipients
-dotseal encrypt -r dsk-pub-alice... -r dsk-pub-bob...
+dotseal encrypt -r dsk-pq-pub-alice... -r dsk-pq-pub-bob...
 dotseal encrypt --recipients-file team-pubkeys.txt
 
 # Selective encryption: keep some keys readable in the committed file
@@ -92,7 +92,7 @@ dotseal edit
 dotseal edit staging.env.enc --plain-key FEATURE_FLAG
 
 # Recipient management (asymmetric files only)
-dotseal add-recipient dsk-pub-newhire... .env.enc
+dotseal add-recipient dsk-pq-pub-newhire... .env.enc
 dotseal rm-recipient 3f2a1b9c .env.enc   # fingerprint or full public key
 ```
 
@@ -112,9 +112,9 @@ Resolution order when flags are omitted: `--key` → `--key-file` → `DOTSEAL_M
 
 | Flag | Behavior |
 | --- | --- |
-| `--private-key` | Recipient private key (`dsk-prv-…`). Overrides env var and key file. |
+| `--private-key` | Recipient private key (`dsk-pq-prv-…`). Overrides env var and key file. |
 | `--private-key-file` | Explicit path to a private key file. Error if missing. Otherwise `.dotseal.prv` is discovered upward. |
-| `-r` / `--recipient` | Recipient public key (`dsk-pub-…`). Repeatable. Passing any recipient switches `encrypt` / `edit` to asymmetric mode. |
+| `-r` / `--recipient` | Recipient public key (`dsk-pq-pub-…`). Repeatable. Passing any recipient switches `encrypt` / `edit` to asymmetric mode. |
 | `--recipients-file` | One public key per line (`#` comments allowed). Combined with `-r`. |
 | `--print` (`keygen` only) | Print private + public keys to stdout; do not write `.dotseal.prv`. |
 | `--out` (`keygen` only) | Where to write the private key (default: `.dotseal.prv` in the current directory). |

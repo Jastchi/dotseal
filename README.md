@@ -56,7 +56,7 @@ load_env()  # reads .env.enc and injects decrypted values into os.environ
 | `.env` | No | Cleartext secrets |
 | `.dotseal.key` | Never | Symmetric master key |
 | `.dotseal.prv` | Never | Asymmetric private key |
-| `dsk-pub-...` | Yes | Asymmetric public keys are safe to share |
+| `dsk-pq-pub-...` | Yes | Asymmetric public keys are safe to share |
 
 ## Documentation
 

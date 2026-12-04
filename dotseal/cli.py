@@ -2,7 +2,7 @@
 
 Commands:
     init                     create a master key + gitignore it (symmetric)
-    keygen                   create an X25519 recipient key pair (asymmetric)
+    keygen                   create a post-quantum recipient key pair (asymmetric)
     encrypt [in] [out]       .env      -> .env.enc
     decrypt [in] [out]       .env.enc  -> .env  (auto-detects sym/asym)
     edit [file]              decrypt -> $EDITOR -> re-encrypt (sops-style)
@@ -116,6 +116,9 @@ def _collect_recipients(args: argparse.Namespace) -> list[str]:
                 stripped = line.strip()
                 if stripped and not stripped.startswith("#"):
                     recipients.append(stripped)
+    for recipient in recipients:
+        # Reject a bad or legacy key up front, e.g. before `edit` opens an editor.
+        crypto.load_recipient_public_key(recipient)
     return recipients
 
 
@@ -583,7 +586,7 @@ def build_parser() -> argparse.ArgumentParser:
     def add_private_key_args(p: argparse.ArgumentParser) -> None:
         p.add_argument(
             "--private-key",
-            help="Recipient private key (dsk-prv-...). Overrides env var and key file.",
+            help="Recipient private key (dsk-pq-prv-...). Overrides env var and key file.",
         )
         p.add_argument(
             "--private-key-file",
@@ -596,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--recipient",
             action="append",
             metavar="PUBKEY",
-            help="Recipient public key (dsk-pub-...). Repeatable. Enables asymmetric mode.",
+            help="Recipient public key (dsk-pq-pub-...). Repeatable. Enables asymmetric mode.",
         )
         p.add_argument(
             "--recipients-file",
@@ -628,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_keygen = sub.add_parser(
-        "keygen", help="Generate an X25519 recipient key pair (asymmetric)."
+        "keygen", help="Generate a post-quantum recipient key pair (asymmetric)."
     )
     p_keygen.add_argument(
         "--out",
@@ -723,7 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
         "add-recipient", help="Grant a new recipient access to an asymmetric file."
     )
     p_add.add_argument(
-        "public_key", metavar="PUBKEY", help="Recipient public key (dsk-pub-...)."
+        "public_key", metavar="PUBKEY", help="Recipient public key (dsk-pq-pub-...)."
     )
     p_add.add_argument("file", nargs="?", default=".env.enc")
     add_private_key_args(p_add)

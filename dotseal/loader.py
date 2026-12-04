@@ -26,14 +26,14 @@ def load_env(
 
     Mirrors ``python-dotenv``'s ``load_dotenv`` so it can be used as a drop-in
     replacement, but reads a structurally-encrypted ``.env.enc`` file. The
-    encryption mode (symmetric master key vs. asymmetric X25519 recipients) is
+    encryption mode (symmetric master key vs. asymmetric recipients) is
     auto-detected from the file's metadata.
 
     Args:
         dotenv_path: path to the encrypted env file (default ``".env.enc"``).
         master_key: base64 master key for symmetric files. If ``None``, it is
             resolved from the ``DOTSEAL_MASTER_KEY`` env var or a local key file.
-        private_key: ``dsk-prv-...`` recipient private key for asymmetric files.
+        private_key: ``dsk-pq-prv-...`` recipient private key for asymmetric files.
             If ``None``, it is resolved from the ``DOTSEAL_PRIVATE_KEY`` env var
             or a local ``.dotseal.prv`` file.
         override: if ``False`` (default), variables already present in

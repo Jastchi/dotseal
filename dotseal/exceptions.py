@@ -33,10 +33,10 @@ class InvalidMasterKeyError(KeyManagementError):
 
 
 class InvalidRecipientKeyError(KeyManagementError):
-    """Raised when an X25519 recipient public/private key is malformed.
+    """Raised when a recipient public/private key is malformed.
 
-    Covers a missing ``dsk-pub-``/``dsk-prv-`` prefix, invalid base64, or the
-    wrong decoded length for an X25519 key.
+    Covers a wrong key prefix (including a legacy public key used for new
+    encryption), invalid base64, or the wrong decoded length.
     """
 
 

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 
 [options]
@@ -346,7 +346,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cryptography", specifier = ">=42" },
+    { name = "cryptography", specifier = ">=48" },
     { name = "pytest", marker = "python_full_version >= '3.10' and extra == 'dev'", specifier = "==9.1.1" },
     { name = "pytest", marker = "python_full_version < '3.10' and extra == 'dev'", specifier = "==9.1.1" },
     { name = "pytest-cov", marker = "extra == 'dev'" },

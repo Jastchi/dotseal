@@ -30,7 +30,8 @@ classifiers = [
 dependencies = [
     # A range, not an exact pin: dotseal is a library, and an == pin forces
     # version conflicts onto every consumer.
-    "cryptography>=42",
+    # 48 is the first release whose wheels ship the ML-KEM-768 + X25519 KEM.
+    "cryptography>=48",
 ]
 
 [project.urls]

@@ -112,7 +112,7 @@ def test_roundtrip_edge_values(value):
     assert crypto.decrypt_value(key, token, aad="K") == value
 
 
-# --- Asymmetric (X25519 recipient) primitives -------------------------------
+# --- Asymmetric (recipient) primitives -------------------------------
 
 
 def test_generate_recipient_keypair_format():
@@ -120,8 +120,8 @@ def test_generate_recipient_keypair_format():
     assert priv.startswith(crypto.PRIVKEY_PREFIX)
     assert pub.startswith(crypto.PUBKEY_PREFIX)
     # both halves decode to 32 raw bytes
-    assert len(base64.b64decode(priv[len(crypto.PRIVKEY_PREFIX) :])) == 32
-    assert len(base64.b64decode(pub[len(crypto.PUBKEY_PREFIX) :])) == 32
+    assert len(base64.b64decode(priv[len(crypto.PRIVKEY_PREFIX) :])) == 96
+    assert len(base64.b64decode(pub[len(crypto.PUBKEY_PREFIX) :])) == 1216
 
 
 def test_public_key_str_from_private_matches_generated():
@@ -134,10 +134,10 @@ def test_recipient_keys_reject_swapped_halves():
     with pytest.raises(InvalidRecipientKeyError):
         crypto.load_recipient_public_key(priv)  # private given where public expected
     with pytest.raises(InvalidRecipientKeyError):
-        crypto.load_recipient_private_key(pub)
+        crypto.public_key_str_from_private(pub)
 
 
-@pytest.mark.parametrize("bad", ["", "   ", "dsk-pub-not-base64!!!", "no-prefix"])
+@pytest.mark.parametrize("bad", ["", "   ", "dsk-pq-pub-not-base64!!!", "no-prefix"])
 def test_load_recipient_public_rejects_invalid(bad):
     with pytest.raises(InvalidRecipientKeyError):
         crypto.load_recipient_public_key(bad)
@@ -154,27 +154,21 @@ def test_recipient_fingerprint_stable_and_distinct():
 def test_wrap_unwrap_dek_roundtrip():
     priv, pub = crypto.generate_recipient_keypair()
     dek = crypto.generate_data_key()
-    ephem, enc = crypto.wrap_dek(crypto.load_recipient_public_key(pub), dek)
-    recovered = crypto.unwrap_dek(crypto.load_recipient_private_key(priv), ephem, enc)
-    assert recovered == dek
+    assert crypto.unwrap_dek(priv, crypto.wrap_dek(pub, dek)) == dek
 
 
 def test_wrap_is_nondeterministic():
     _, pub = crypto.generate_recipient_keypair()
     dek = crypto.generate_data_key()
-    pub_obj = crypto.load_recipient_public_key(pub)
-    a = crypto.wrap_dek(pub_obj, dek)
-    b = crypto.wrap_dek(pub_obj, dek)
-    assert a != b  # fresh ephemeral key each time
+    assert crypto.wrap_dek(pub, dek) != crypto.wrap_dek(pub, dek)
 
 
 def test_unwrap_with_wrong_key_fails():
     _, pub = crypto.generate_recipient_keypair()
     other_priv, _ = crypto.generate_recipient_keypair()
-    dek = crypto.generate_data_key()
-    ephem, enc = crypto.wrap_dek(crypto.load_recipient_public_key(pub), dek)
+    wrapped = crypto.wrap_dek(pub, crypto.generate_data_key())
     with pytest.raises(DecryptionError):
-        crypto.unwrap_dek(crypto.load_recipient_private_key(other_priv), ephem, enc)
+        crypto.unwrap_dek(other_priv, wrapped)
 
 
 def test_load_key_bytes_rejects_non_string():
@@ -226,21 +220,12 @@ def test_decrypt_value_rejects_too_short_blob():
 
 def test_unwrap_dek_rejects_invalid_base64():
     priv, _ = crypto.generate_recipient_keypair()
-    with pytest.raises(DecryptionError):
-        crypto.unwrap_dek(
-            crypto.load_recipient_private_key(priv), "not!base64", "also!bad"
-        )
+    with pytest.raises(DecryptionError, match="invalid base64"):
+        crypto.unwrap_dek(priv, "not!base64")
 
 
-def test_unwrap_dek_rejects_wrong_field_lengths():
-    import base64
-
-    priv, _ = crypto.generate_recipient_keypair()
-    # ephem_pub_raw with wrong length (not 32 bytes)
-    bad_ephem = base64.b64encode(b"tooshort").decode()
-    _, pub = crypto.generate_recipient_keypair()
-    _, valid_enc = crypto.wrap_dek(
-        crypto.load_recipient_public_key(pub), crypto.generate_data_key()
-    )
-    with pytest.raises(DecryptionError):
-        crypto.unwrap_dek(crypto.load_recipient_private_key(priv), bad_ephem, valid_enc)
+def test_unwrap_dek_rejects_mismatched_slot_type():
+    priv, pub = crypto.generate_recipient_keypair()
+    wrapped = crypto.wrap_dek(pub, crypto.generate_data_key())
+    with pytest.raises(DecryptionError, match="different types"):
+        crypto.unwrap_dek(priv, wrapped, "AAAA")
