@@ -45,6 +45,17 @@ def test_discovered_key_writable_by_everyone_is_refused(tmp_path, monkeypatch):
     assert core.resolve_master_key(search_dir=str(subdir)) == key.read_text()
 
 
+def test_discovered_key_is_read_without_ownership_check_on_windows(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(core.ENV_VAR_NAME, raising=False)
+    monkeypatch.delattr(os, "geteuid", raising=False)  # as on Windows
+    key = tmp_path / core.KEY_FILE_NAME
+    key.write_text(crypto.generate_master_key())
+    key.chmod(0o666)
+    assert core.resolve_master_key(search_dir=str(tmp_path)) == key.read_text()
+
+
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX ownership only")
 def test_discovered_key_hard_linked_in_is_refused(tmp_path, monkeypatch):
     # Another user can hard-link a file we own into a shared directory.
