@@ -8,6 +8,8 @@ import { MasterKeyNotFoundError } from "./errors";
 export interface KeyOptions {
   masterKey?: string;
   keyFile?: string;
+  /** A keyFile set only in workspace settings, which are not honored. */
+  ignoredWorkspaceKeyFile?: string;
 }
 
 export function findKeyFile(startDir: string): string | undefined {
@@ -23,6 +25,37 @@ export function findKeyFile(startDir: string): string | undefined {
       return undefined;
     }
     current = parent;
+  }
+}
+
+// Upward discovery can reach shared directories (/tmp, /Users/Shared), so a
+// discovered key must be owned by us (or root, for mounted secrets), not
+// world-writable, and reached through no symlink or extra hard link another
+// user could have created. It is checked on the open descriptor (the file
+// checked is the file read) and opened non-blocking so a planted FIFO cannot
+// hang the extension host. Windows has no POSIX uids: no ownership check there.
+function readDiscoveredKey(file: string): string {
+  if (typeof process.geteuid !== "function") {
+    return fs.readFileSync(file, "utf8").trim();
+  }
+  const trusted = [process.geteuid(), 0];
+  const refusal = new MasterKeyNotFoundError(
+    `Refusing to use ${file}: another user could have placed it (it is owned by someone else, ` +
+      "writable by everyone, or linked in). If it is yours, fix its ownership and run " +
+      "`chmod 600`; otherwise configure the key explicitly or set DOTSEAL_MASTER_KEY."
+  );
+  if (!trusted.includes(fs.lstatSync(file).uid)) {
+    throw refusal;
+  }
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || !trusted.includes(st.uid) || (st.mode & 0o002) !== 0 || st.nlink !== 1) {
+      throw refusal;
+    }
+    return fs.readFileSync(fd, "utf8").trim();
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -44,14 +77,24 @@ export function resolveMasterKey(searchDir: string, options: KeyOptions = {}): s
     return fs.readFileSync(keyFile, "utf8").trim();
   }
 
+  if (options.ignoredWorkspaceKeyFile?.trim()) {
+    // Falling through to the env var / discovery would use a different key
+    // than the one the workspace names, so refuse instead.
+    throw new MasterKeyNotFoundError(
+      `dotseal.keyFile (${options.ignoredWorkspaceKeyFile}) is set in workspace settings, ` +
+        "which dotseal ignores because they are typically committed to git. " +
+        "Set it in your user settings, or remove it to use DOTSEAL_MASTER_KEY or .dotseal.key."
+    );
+  }
+
   const envValue = process.env[ENV_VAR_NAME];
   if (envValue?.trim()) {
     return envValue.trim();
   }
 
   const keyFile = findKeyFile(searchDir);
-  if (keyFile && fs.existsSync(keyFile) && fs.statSync(keyFile).isFile()) {
-    return fs.readFileSync(keyFile, "utf8").trim();
+  if (keyFile) {
+    return readDiscoveredKey(keyFile);
   }
 
   throw new MasterKeyNotFoundError(

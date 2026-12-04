@@ -10,10 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.ref_name }}
 
     steps:
     - name: Checkout code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        # Keep the write token out of .git/config while npm and vsce run; only
+        # the upload and push steps receive it.
+        persist-credentials: false
 
     - name: Setup Node
       uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -23,8 +29,7 @@ jobs:
     - name: Bump version in package.json
       working-directory: editors/vscode
       run: |
-        VERSION="${{ github.ref_name }}"
-        VERSION="${VERSION#ext-v}"
+        VERSION="${TAG#ext-v}"
         npm version "$VERSION" --no-git-tag-version
 
     - name: Install dependencies
@@ -40,20 +45,22 @@ jobs:
 
     - name: Package extension
       working-directory: editors/vscode
-      run: npx @vscode/vsce package
+      # vsce is a pinned devDependency, so the lockfile decides what runs here.
+      run: npx --no-install vsce package
 
     - name: Upload to release
       working-directory: editors/vscode
-      run: gh release upload ${{ github.ref_name }} *.vsix
+      run: gh release upload "$TAG" ./*.vsix
       env:
         GH_TOKEN: ${{ github.token }}
 
     - name: Commit version bump
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        VERSION="${{ github.ref_name }}"
-        VERSION="${VERSION#ext-v}"
+        VERSION="${TAG#ext-v}"
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
         git add editors/vscode/package.json editors/vscode/package-lock.json
         git commit -m "chore: bump VS Code extension version to $VERSION"
-        git push origin HEAD:main
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main

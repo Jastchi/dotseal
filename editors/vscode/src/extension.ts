@@ -115,35 +115,45 @@ async function pickEncryptedFile(): Promise<vscode.Uri | undefined> {
   return selection;
 }
 
-let warnedAboutWorkspaceMasterKey = false;
+const warnedAboutWorkspaceSetting = new Set<string>();
+
+function isSet(value: unknown): boolean {
+  return Array.isArray(value) ? value.length > 0 : String(value ?? "").trim() !== "";
+}
+
+// Workspace settings are routinely committed to git, so a teammate (or a
+// cloned repo) could set them. Settings that choose the key or decide which
+// secrets stay unencrypted are only honored from user (global) settings; a
+// workspace value is ignored with a one-time warning.
+export function userOnlySetting<T>(config: vscode.WorkspaceConfiguration, name: string): T | undefined {
+  const inspected = config.inspect<T>(name);
+  const workspaceSet = [inspected?.workspaceFolderValue, inspected?.workspaceValue].some(isSet);
+  if (workspaceSet && !warnedAboutWorkspaceSetting.has(name)) {
+    warnedAboutWorkspaceSetting.add(name);
+    void vscode.window.showWarningMessage(
+      `dotseal: ignoring dotseal.${name} from workspace settings, which are ` +
+        "typically committed to git. Set it in your user settings instead."
+    );
+  }
+  return inspected?.globalValue;
+}
 
 function readKeyOptions(): KeyOptions {
   const config = vscode.workspace.getConfiguration("dotseal");
-  // Workspace settings are routinely committed to git, so a masterKey set
-  // there is one `git push` away from leaking. Only honor the user-level
-  // (global) value and warn when a workspace value is being ignored.
-  const inspected = config.inspect<string>("masterKey");
-  const workspaceValue =
-    inspected?.workspaceValue ?? inspected?.workspaceFolderValue;
-  if (workspaceValue?.trim() && !warnedAboutWorkspaceMasterKey) {
-    warnedAboutWorkspaceMasterKey = true;
-    void vscode.window.showWarningMessage(
-      "dotseal: ignoring dotseal.masterKey from workspace settings — workspace " +
-        "settings are typically committed to git. Set it in your user settings, " +
-        "or better, use DOTSEAL_MASTER_KEY / a .dotseal.key file."
-    );
-  }
+  const keyFile = config.inspect<string>("keyFile");
   return {
-    masterKey: inspected?.globalValue ?? "",
-    keyFile: config.get<string>("keyFile", "")
+    masterKey: userOnlySetting<string>(config, "masterKey") ?? "",
+    keyFile: userOnlySetting<string>(config, "keyFile") ?? "",
+    ignoredWorkspaceKeyFile: keyFile?.workspaceFolderValue ?? keyFile?.workspaceValue
   };
 }
 
-function readSelectiveEncryptionOptions(fileUri: vscode.Uri): SelectiveEncryptionOptions {
-  const config = vscode.workspace.getConfiguration("dotseal", fileUri);
+function readSelectiveEncryptionOptions(_fileUri: vscode.Uri): SelectiveEncryptionOptions {
+  // User-only settings do not vary per folder, so no resource scope is needed.
+  const config = vscode.workspace.getConfiguration("dotseal");
   return {
-    plainKeys: config.get<string[]>("plaintextKeys", []),
-    plainKeyRegex: config.get<string[]>("plaintextKeyRegex", [])
+    plainKeys: userOnlySetting<string[]>(config, "plaintextKeys") ?? [],
+    plainKeyRegex: userOnlySetting<string[]>(config, "plaintextKeyRegex") ?? []
   };
 }
 

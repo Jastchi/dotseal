@@ -150,13 +150,18 @@ def _gitignore_covers(content: str, name: str) -> bool:
     """
     covered = False
     for line in content.splitlines():
-        entry = line.strip()
+        # git ignores trailing spaces but treats leading ones as part of the
+        # pattern, so only strip the right side.
+        entry = line.rstrip()
         if not entry or entry.startswith("#"):
             continue
         negated = entry.startswith("!")
         if negated:
-            entry = entry[1:].strip()
-        entry = entry.rstrip("/").lstrip("/")
+            entry = entry[1:]
+        # A trailing slash matches directories only, never the key file.
+        if entry.endswith("/"):
+            continue
+        entry = entry.lstrip("/")
         if entry and (entry == name or fnmatch.fnmatch(name, entry)):
             covered = not negated
     return covered
@@ -541,6 +546,9 @@ def cmd_add_recipient(args: argparse.Namespace) -> int:
     core.write_secret_file(args.file, out, mode=0o644)
     fp = crypto.recipient_fingerprint(args.public_key)
     print(f"Added recipient {fp} to {args.file}")
+    # Name what was shared, so a file swapped in from elsewhere stands out.
+    shared = ", ".join(sorted(core.sealed_keys(parser.parse(out))))
+    print(f"  {fp} can now read: {shared}")
     return 0
 
 

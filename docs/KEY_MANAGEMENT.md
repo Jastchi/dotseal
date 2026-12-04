@@ -18,6 +18,8 @@ For asymmetric files, private key resolution order is:
 3. `DOTSEAL_PRIVATE_KEY` environment variable.
 4. Local `.dotseal.prv` (searched upward from current directory).
 
+A key file found by the upward search must be owned by you (or by root, as with mounted secrets) and must not be world-writable; otherwise dotseal refuses it, because another local user could have planted it in a shared parent directory. Explicit `--key-file` / `--private-key-file` paths, and the environment variables, are not checked.
+
 ## Generation
 
 ```python
