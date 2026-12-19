@@ -43,7 +43,7 @@ Changelog = "https://github.com/Jastchi/dotseal/releases"
 dev = [
     "pytest==9.1.1; python_version < '3.10'",  # renovate: ignore
     "pytest==9.1.1; python_version >= '3.10'",
-    "pytest-cov",
+    "pytest-cov==7.1.0",
     "ruff==0.15.16",
     "ty==0.0.47",
 ]
