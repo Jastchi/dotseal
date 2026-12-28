@@ -96,8 +96,8 @@ from dotseal import (
 )
 
 priv, pub = generate_recipient_keypair()
-enc = encrypt_text_asymmetric("FOO=bar\n", [pub])   # -> ".env.enc" text
-cleartext = decrypt_text_asymmetric(enc, priv)       # -> ".env" text
+enc = encrypt_text_asymmetric("FOO=bar\n", [pub])  # -> ".env.enc" text
+cleartext = decrypt_text_asymmetric(enc, priv)  # -> ".env" text
 ```
 
 ## See also
