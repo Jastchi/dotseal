@@ -52,7 +52,8 @@ docker run -e DOTSEAL_MASTER_KEY="$(cat .dotseal.key)" my-image
 ```python
 # main.py
 from dotseal import load_env
-load_env()   # picks up DOTSEAL_MASTER_KEY from the container env
+
+load_env()  # picks up DOTSEAL_MASTER_KEY from the container env
 ```
 
 ## Kubernetes (symmetric example)

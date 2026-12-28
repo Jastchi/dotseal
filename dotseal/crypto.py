@@ -37,7 +37,7 @@ import binascii
 import contextlib
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 
 from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, hpke
@@ -216,7 +216,7 @@ def decrypt_value(key_bytes: bytes, token: str, *, aad: str) -> str:
 
 
 @contextlib.contextmanager
-def _mlkem_backend() -> Iterator[None]:
+def _mlkem_backend() -> Generator[None, None, None]:
     """Report a ``cryptography`` build without ML-KEM as a ``DotsealError``."""
     try:
         yield
